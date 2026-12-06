@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +19,8 @@ from core.services.account_service import create_account, get_accounts
 
 HEAD = "0002_exact_transaction_amount"
 # Legacy REAL amounts as the pre-#3 worker stored them (float(Decimal)), and
-# the exact text revision 0002 must recover from each.
+# the text revision 0002 must produce for each: the shortest form that
+# round-trips to the stored double.
 LEGACY_AMOUNTS = [
     (5.1, "5.1"),
     (-12.34, "-12.34"),
@@ -27,9 +29,26 @@ LEGACY_AMOUNTS = [
     (0.0001, "0.0001"),
     (12345678901.2345, "12345678901.2345"),
     (999999999999999.0, "999999999999999"),
-    # A 0.1 + 0.2 artifact must not survive as "0.30000000000000004".
-    (0.1 + 0.2, "0.3"),
+    # Two pairs of distinct doubles that 15-significant-digit rounding would
+    # have collapsed onto the same text; each must keep its own value.
+    (0.1 + 0.2, "0.30000000000000004"),
+    (0.3, "0.3"),
+    (1234567.8900000001, "1234567.8900000001"),
+    (1234567.89, "1234567.89"),
 ]
+COLLIDING_PAIRS = [(0.1 + 0.2, 0.3), (1234567.8900000001, 1234567.89)]
+
+
+def load_0002():
+    path = (
+        Path(core.db.__file__).with_name("migrations")
+        / "versions"
+        / "0002_exact_transaction_amount.py"
+    )
+    spec = importlib.util.spec_from_file_location("migration_0002", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def migrate(direction, revision):
@@ -71,6 +90,10 @@ def assert_exact_amounts(engine):
         )
     assert stored == expected
     assert all(isinstance(value, str) for value in stored)
+    # Lossless with respect to the legacy double, so distinct values stay
+    # distinct.
+    assert [float(v) for v in stored] == [v for v, _want in LEGACY_AMOUNTS]
+    assert len(set(stored)) == len(set(v for v, _want in LEGACY_AMOUNTS))
     with Session(engine) as session:
         rows = session.exec(
             select(TransactionDb)
@@ -225,3 +248,59 @@ def test_sqlite_real_amounts_become_exact_text_and_downgrade(monkeypatch, tmp_pa
     # Upgrading again after a rollback is idempotent.
     init_db()
     assert_exact_amounts(engine)
+
+
+def test_colliding_pairs_are_distinct_doubles_that_collide_at_15_digits():
+    for first, second in COLLIDING_PAIRS:
+        assert first != second
+        assert format(first, ".15g") == format(second, ".15g")
+
+
+def test_legacy_conversion_round_trips_and_passes_null_through():
+    migration = load_0002()
+    assert migration.legacy_float_to_text(None) is None
+    for value, want in LEGACY_AMOUNTS + [(1e-05, "0.00001"), (1e16, None)]:
+        text_value = migration.legacy_float_to_text(value)
+        assert "e" not in text_value.lower()
+        assert float(text_value) == value
+        if want is not None:
+            assert text_value == want
+    assert migration.round_trip_failures([(1, None, None), (2, 0.3, "0.3")]) == []
+    # A 15-digit rendering of 0.1 + 0.2 would not round-trip.
+    assert migration.round_trip_failures(
+        [(7, 0.1 + 0.2, "0.3"), (8, 1.0, None), (9, None, "1")]
+    ) == [7, 8, 9]
+
+
+def test_sqlite_preflight_stops_and_names_only_row_ids(monkeypatch, tmp_path):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATA_PATH", str(tmp_path))
+    migrate("upgrade", "0001_baseline")
+    engine = get_engine()
+    with engine.begin() as connection:
+        insert_legacy_amounts(connection)
+        # SQLite keeps non-numeric text in a REAL column as text; it cannot be
+        # converted to a double, so the preflight must refuse it.
+        connection.execute(
+            text('UPDATE "transaction" SET amount = :bad WHERE id = 101'),
+            {"bad": "secret-amount"},
+        )
+
+    with pytest.raises(RuntimeError) as excinfo:
+        migrate("upgrade", "head")
+    message = str(excinfo.value)
+    assert "[101]" in message
+    assert "secret-amount" not in message
+    assert "preflight" in message
+
+    with engine.connect() as connection:
+        assert (
+            connection.scalar(text("SELECT version_num FROM alembic_version"))
+            == "0001_baseline"
+        )
+        assert (
+            connection.exec_driver_sql(
+                "SELECT type FROM pragma_table_info('transaction') WHERE name = 'amount'"
+            ).scalar()
+            == "FLOAT"
+        )

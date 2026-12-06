@@ -2,27 +2,37 @@
 
 Legacy rows hold an IEEE double (SQLite REAL / PostgreSQL double precision)
 that was produced by ``float(Decimal(ofx_amount))``. Neither database's own
-float-to-text cast is safe for recovering the original decimal: SQLite >= 3.4x
-casts to up to 17 significant digits (``12345678901.2345`` becomes
-``'12345678901.234501'``, ``0.1 + 0.2`` becomes ``'0.30000000000000004'``) and
-PostgreSQL's ``float8::text`` emits the shortest round-trip form, which keeps
-arithmetic artifacts. So the conversion reads each legacy value as a Python
-float and formats it with 15 significant digits: a double that came from a
-decimal with at most 15 significant digits (every amount Sure can store
-exactly, see ``core.money``) is always recovered exactly, and the result is
-rendered as a canonical fixed-point string (no exponent, no trailing zeros,
-no negative zero). Trailing zeros of the original text (``5.10``) were already
-lost when the value was stored as REAL and cannot be restored.
+float-to-text cast is a dependable, engine-independent rendering (SQLite
+>= 3.4x casts to up to 17 significant digits, ``12345678901.2345`` becomes
+``'12345678901.234501'``), so the conversion reads each legacy value as a
+Python float and renders its *shortest round-trip* representation
+(``repr``) as canonical fixed-point text: no exponent, no trailing zeros,
+no negative zero.
+
+The conversion is lossless with respect to the stored double:
+``float(new_text) == old_value`` for every row, so two distinct legacy values
+always stay distinct. A value that came from a short decimal (``12.34``)
+comes back as that decimal. A value the old importer stored with more digits
+than a double can hold, or an arithmetic artifact such as ``0.1 + 0.2``, keeps
+its round-trip form (``0.30000000000000004``) instead of being rounded onto a
+neighbouring value. Digits already lost when the value was stored as REAL
+(including trailing zeros, ``5.10`` stored as ``5.1``) cannot be recovered.
+
+Before any schema change, every converted value is checked to round-trip to
+its original double; if any does not, the upgrade stops and names only the
+affected row ids (never amounts). The written text is read back and checked
+again after the column change.
 
 The same Python path is used for SQLite and PostgreSQL, so both produce
 identical text. SQLite changes the column type in batch (table recreate) mode.
 
-Downgrade converts the text back to a double. That is lossy by nature (it is
-the legacy representation) and is only meant for rolling back a release.
+Downgrade converts the text back to a double. For rows written by this
+upgrade it restores the original double exactly; amounts written later as
+text are rounded to the nearest double, as the legacy schema always did.
 """
 
 import math
-from decimal import Decimal
+from decimal import Context, Decimal
 
 import sqlalchemy as sa
 from alembic import op
@@ -31,9 +41,6 @@ revision = "0002_exact_transaction_amount"
 down_revision = "0001_baseline"
 branch_labels = None
 depends_on = None
-
-# Matches the 15 significant digits that core.money guarantees survive Sure.
-_SIGNIFICANT_DIGITS = 15
 
 
 def _table(amount_type) -> sa.Table:
@@ -45,15 +52,52 @@ def _table(amount_type) -> sa.Table:
     )
 
 
-def legacy_float_to_text(value) -> str:
-    """Canonical fixed-point text for a legacy REAL amount."""
+def legacy_float_to_text(value) -> str | None:
+    """Canonical fixed-point text that round-trips to the legacy double.
+
+    ``None`` (NULL) is passed through unchanged.
+    """
+    if value is None:
+        return None
     number = float(value)
     if not math.isfinite(number):
         raise ValueError("non-finite amount")
-    amount = Decimal(format(number, f".{_SIGNIFICANT_DIGITS}g"))
-    if amount.is_zero():
+    if number == 0:
         return "0"
+    # repr() is the shortest string that round-trips (at most 17 significant
+    # digits); normalize in a context wide enough that it cannot round.
+    amount = Decimal(repr(number)).normalize(Context(prec=32))
     return format(amount, "f")
+
+
+def round_trip_failures(rows) -> list:
+    """Ids of ``(row_id, original, text)`` rows whose text is not lossless."""
+    failures = []
+    for row_id, original, converted in rows:
+        if original is None:
+            if converted is not None:
+                failures.append(row_id)
+            continue
+        try:
+            if converted is None or float(Decimal(converted)) != float(original):
+                failures.append(row_id)
+        except (TypeError, ValueError, ArithmeticError):
+            failures.append(row_id)
+    return failures
+
+
+def _abort(row_ids, stage) -> None:
+    # Name only row ids: never echo amounts into logs or error output.
+    ids = ", ".join(str(row_id) for row_id in sorted(row_ids))
+    if stage == "preflight":
+        outcome = "the upgrade stopped before changing the schema"
+    else:
+        outcome = "restore the database backup taken before upgrading"
+    raise RuntimeError(
+        f"amount migration {stage} failed: transaction rows [{ids}] would not "
+        f"keep their stored value exactly; {outcome} and report these row ids "
+        "(see docs/database.md, 'Upgrading: amount migration')"
+    )
 
 
 def _rewrite(connection, table, values) -> None:
@@ -71,16 +115,24 @@ def _rewrite(connection, table, values) -> None:
 def upgrade() -> None:
     connection = op.get_bind()
     legacy = _table(sa.Float)
+    originals = {}
     converted = []
+    unconvertible = []
     for row_id, value in connection.execute(sa.select(legacy.c.id, legacy.c.amount)):
+        originals[row_id] = value
         try:
             converted.append((row_id, legacy_float_to_text(value)))
-        except (TypeError, ValueError):
-            # Do not echo the amount itself into logs or error output.
-            raise RuntimeError(
-                f"transaction row {row_id} has an amount that cannot be "
-                "converted exactly; correct it on a backup copy first"
-            ) from None
+        except (TypeError, ValueError, ArithmeticError):
+            unconvertible.append(row_id)
+    if unconvertible:
+        _abort(unconvertible, "preflight")
+
+    # Preflight: every new value must give back exactly the stored double.
+    failures = round_trip_failures(
+        (row_id, originals[row_id], text) for row_id, text in converted
+    )
+    if failures:
+        _abort(failures, "preflight")
 
     with op.batch_alter_table("transaction") as batch:
         batch.alter_column(
@@ -92,14 +144,26 @@ def upgrade() -> None:
         )
 
     # Overwrite whatever the database's own cast produced.
-    _rewrite(connection, _table(sa.String), converted)
+    current = _table(sa.String)
+    _rewrite(connection, current, converted)
+
+    # Verify what was actually written (raising rolls the migration back
+    # where the database supports transactional DDL).
+    failures = round_trip_failures(
+        (row_id, originals.get(row_id), text)
+        for row_id, text in connection.execute(
+            sa.select(current.c.id, current.c.amount)
+        )
+    )
+    if failures:
+        _abort(failures, "verification")
 
 
 def downgrade() -> None:
     connection = op.get_bind()
     current = _table(sa.String)
     restored = [
-        (row_id, float(Decimal(value)))
+        (row_id, None if value is None else float(Decimal(value)))
         for row_id, value in connection.execute(
             sa.select(current.c.id, current.c.amount)
         )
