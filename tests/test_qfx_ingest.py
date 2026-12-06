@@ -75,7 +75,7 @@ def test_non_statements_are_ignored(worker_entry_points, tmp_path):
     handler_type, parser = worker_entry_points
     passed = []
     handler = handler_type(passed.append)
-    for name in ("statement.qfx.part", "report.csv", ".hidden.QFX", "no-extension"):
+    for name in ("statement.qfx.part", "report.txt", ".hidden.QFX", "no-extension"):
         path = tmp_path / name
         path.touch()
         handler.on_created(FileCreatedEvent(str(path)))
@@ -96,4 +96,38 @@ def test_qfx_with_malformed_amount_is_rejected(worker_entry_points, tmp_path):
     path.write_bytes(source.replace(b"-90071992547409.1234", b"not-a-number"))
 
     with pytest.raises(OfxParserException, match="Invalid Transaction Amount"):
+        parser.parse(path)
+
+
+@pytest.mark.filterwarnings("ignore::bs4.XMLParsedAsHTMLWarning")
+@pytest.mark.parametrize(
+    "variant", ["leading-space", "windows-1252", "headerless", "root-only"]
+)
+def test_qfx_xml_encoding_variants(worker_entry_points, tmp_path, variant):
+    _, parser = worker_entry_points
+    source = (FIXTURES / "xml-card.qfx").read_text(encoding="utf-8")
+    if variant == "leading-space":
+        data = b" \r\n" + source.encode("utf-8")
+    elif variant == "windows-1252":
+        data = source.replace("UTF-8", "windows-1252", 1).encode("cp1252")
+    elif variant == "headerless":
+        data = source.split("\n", 1)[1].encode("utf-8")
+    else:
+        data = source.split("\n", 2)[2].encode("utf-8")
+    path = tmp_path / "variant.qfx"
+    path.write_bytes(data)
+
+    (row,) = parser.parse(path)
+    assert row["payee"] == "Café Example"
+    assert row["transaction_id"] == "synthetic-card-001"
+    assert row["amount"] == Decimal("-12.34")
+
+
+def test_unknown_xml_encoding_fails_instead_of_guessing(worker_entry_points, tmp_path):
+    _, parser = worker_entry_points
+    path = tmp_path / "unsupported.qfx"
+    data = (FIXTURES / "xml-card.qfx").read_bytes()
+    path.write_bytes(data.replace(b'encoding="UTF-8"', b'encoding="not-a-codec"', 1))
+
+    with pytest.raises(OfxParserException, match="Unsupported OFX XML encoding"):
         parser.parse(path)
