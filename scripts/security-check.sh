@@ -6,12 +6,63 @@ cd "$(git rev-parse --show-toplevel)"
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 status=0
-echo "Reviewing Python in core/, worker/ and web/."
-if ! bandit --quiet --ignore-nosec --severity-level medium --confidence-level high \
-  --format custom --msg-template '{relpath}:{line}: {test_id} ({severity}/{confidence})' \
-  -r core worker web 2>"$scratch/bandit.log"; then
-  echo "Python scan failed. Re-run locally for the full diagnostics."
-  status=1
+# Scan every tracked Python file outside tests/, so new packages are covered.
+python_files=()
+while IFS= read -r -d '' file; do
+  python_files+=("$file")
+done < <(git ls-files -z -- '*.py' ':!:tests/**')
+if (( ${#python_files[@]} == 0 )); then
+  echo "No Python files to review."
+else
+  echo "Reviewing ${#python_files[@]} tracked Python file(s) outside tests/."
+  bandit_status=0
+  bandit --quiet --ignore-nosec --severity-level medium --confidence-level high \
+    --format json --output "$scratch/bandit.json" \
+    -- "${python_files[@]}" >"$scratch/bandit.out" 2>"$scratch/bandit.log" \
+    || bandit_status=$?
+  echo "Bandit exit status: $bandit_status"
+  # Bandit exits 0 even when it cannot parse a file, and 1 for findings, so
+  # classify the run from the JSON report. Print only rule IDs and locations.
+  python_status=0
+  python - "$scratch/bandit.json" "$bandit_status" <<'PY' || python_status=$?
+import json
+import re
+import sys
+from pathlib import Path
+
+exit_code = int(sys.argv[2])
+try:
+    report = json.loads(Path(sys.argv[1]).read_text())
+    errors = report["errors"]
+    results = report["results"]
+except (OSError, ValueError, KeyError, TypeError):
+    report = None
+safe_path = re.compile(r"[A-Za-z0-9_./-]+")
+if report is None or errors or exit_code not in (0, 1):
+    print("Python scan errored (tool failure). Re-run locally for the full diagnostics.")
+    for error in errors if report is not None else []:
+        name = str(error.get("filename", "")).removeprefix("./")
+        if safe_path.fullmatch(name):
+            print(f"  {name}: could not be scanned")
+    sys.exit(2)
+if results or exit_code == 1:
+    print("Python scan found issues. Re-run locally for the full diagnostics.")
+    for result in results:
+        name = str(result.get("filename", "")).removeprefix("./")
+        line = result.get("line_number")
+        rule = str(result.get("test_id", ""))
+        severity = str(result.get("issue_severity", ""))
+        confidence = str(result.get("issue_confidence", ""))
+        if (safe_path.fullmatch(name) and isinstance(line, int)
+                and re.fullmatch(r"B[0-9]{3}", rule)
+                and re.fullmatch(r"[A-Z]+", severity)
+                and re.fullmatch(r"[A-Z]+", confidence)):
+            print(f"  {name}:{line}: {rule} ({severity}/{confidence})")
+    sys.exit(1)
+PY
+  if (( python_status != 0 )); then
+    status=1
+  fi
 fi
 
 # On PRs, gate the workflows changed in the merge result, not legacy files
