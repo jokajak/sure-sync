@@ -4,7 +4,7 @@ import io
 import json
 import os
 import tempfile
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 # Configure the app before importing it: core.config / core.db read these at
 # import time and the engine points at DATA_PATH.
@@ -106,6 +106,79 @@ def test_validate_sure_amount_ok(value):
 def test_validate_sure_amount_rejects(value):
     with pytest.raises(AmountError):
         validate_sure_amount(Decimal(value))
+
+
+# ------------------------------------------- decimal context independence
+
+
+OVERPRECISE = [
+    # 40 integer digits: beyond the default 28-digit context.
+    "1234567890123456789012345678901234567890",
+    # Rounds to 0.1 at 28 digits, which would pass validation if the
+    # validator normalized (rounded) before counting digits.
+    "0.1000000000000000000000000000000000001",
+    "-12345.670000000000000000000000000000000001",
+]
+
+
+@pytest.mark.parametrize("value", OVERPRECISE)
+def test_overprecise_amounts_are_rejected_not_rounded(value):
+    with pytest.raises(AmountError):
+        validate_sure_amount(Decimal(value))
+    with pytest.raises(AmountError):
+        Transaction.from_ofx_data(
+            "acc-1", {"amount": Decimal(value), "currency": "USD"}
+        )
+    # Encoding never rounds either, even beyond the context precision.
+    assert to_api_string(Decimal(value)) == value
+
+
+def test_overprecise_amount_is_never_sent():
+    base = FakeBase()
+    client = TransactionsClient(base)
+    result = client.create(
+        Transaction("acc-1", "2024-01-02", Decimal(OVERPRECISE[1]), "X", currency="USD")
+    )
+    assert not result.is_successful
+    assert base.posts == [] and base.gets == []
+
+
+def test_low_ambient_precision_does_not_change_results():
+    amount = Decimal("12345.67")
+    with localcontext() as ctx:
+        ctx.prec = 3
+        assert validate_sure_amount(amount) == amount
+        assert str(validate_sure_amount(Decimal("12345.6700"))) == "12345.6700"
+        assert to_api_string(amount) == "12345.67"
+        assert to_api_string(Decimal("-0.00")) == "0.00"
+        assert ofx_amount_to_nature(amount) == (amount, "income")
+        assert str(ofx_amount_to_nature(Decimal("-12345.67"))[0]) == "12345.67"
+        assert str(to_sure_entry_amount(amount, "income")) == "-12345.67"
+        assert str(to_sure_entry_amount(Decimal("-12345.67"), "expense")) == "12345.67"
+        txn = Transaction.from_ofx_data(
+            "acc-1", {"amount": Decimal("-12345.67"), "currency": "USD"}
+        )
+        assert txn.to_json()["amount"] == "12345.67"
+        assert txn.nature == "expense"
+        assert sure_entry_amount_from_payload(
+            {"signed_amount_cents": 1234567, "currency": "USD"}
+        ) == (Decimal("-12345.67"), MINOR_UNIT)
+        assert amounts_match(amount, Decimal("12345.674"), MINOR_UNIT, "USD")
+        assert not amounts_match(amount, Decimal("12345.68"), MINOR_UNIT, "USD")
+        assert amounts_match(
+            amount.copy_negate(), amount, UNSIGNED_MINOR_UNIT, "USD"
+        )
+        # Validation still rejects by the real digit count, not a rounded one.
+        with pytest.raises(AmountError):
+            validate_sure_amount(Decimal("1.23456"))
+
+        base = FakeBase([{"name": "Pay", "currency": "USD",
+                          "amount_decimal": "-12345.6700"}])
+        client = TransactionsClient(base)
+        txn = Transaction("acc-1", "2024-01-02", amount, "Pay",
+                          currency="USD", nature="income")
+        assert client.exists(txn) is True
+        assert base.gets[0][1]["min_amount"] == "-12345.67"
 
 
 # ------------------------------------------------------------ OFX mapping

@@ -13,10 +13,19 @@ anything beyond that is rejected locally rather than silently rounded by Sure.
 Sign conventions:
   * OFX ``TRNAMT``: positive = money into the account, negative = money out.
   * Sure entries:   positive = outflow (expense), negative = inflow (income).
+
+Context independence: Decimal arithmetic (``abs()``, unary ``-``,
+``normalize()``, ``scaleb()``, ``quantize()``) rounds to the *ambient*
+``decimal`` context precision (28 digits by default, and whatever a caller
+set with ``localcontext()``). Nothing here may depend on it, so digit counts
+are read from ``as_tuple()`` of the original value, signs are changed with
+``copy_abs()`` / ``copy_negate()``, and the one deliberate rounding
+(``amounts_match``) runs in an explicit local context that is wide enough
+to be exact apart from the requested quantization.
 """
 
 import re
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
 
 # decimal(19,4) on Sure's side.
 MAX_FRACTION_DIGITS = 4
@@ -66,6 +75,21 @@ def parse_decimal(value) -> Decimal:
     return result
 
 
+def _significant_tuple(amount: Decimal):
+    """``as_tuple()`` with trailing zeros stripped, without any rounding.
+
+    Equivalent to ``amount.normalize().as_tuple()`` for a finite non-zero
+    amount, but independent of the ambient decimal context (``normalize``
+    rounds to the context precision first).
+    """
+    sign, digits, exponent = amount.as_tuple()
+    digits = list(digits)
+    while len(digits) > 1 and digits[-1] == 0:
+        digits.pop()
+        exponent += 1
+    return sign, tuple(digits), exponent
+
+
 def validate_sure_amount(amount: Decimal) -> Decimal:
     """Ensure ``amount`` can be stored by Sure exactly; return it unchanged.
 
@@ -75,7 +99,7 @@ def validate_sure_amount(amount: Decimal) -> Decimal:
     if amount.is_zero():
         return amount
 
-    _sign, digits, exponent = amount.normalize().as_tuple()
+    _sign, digits, exponent = _significant_tuple(amount)
     fraction_digits = max(0, -exponent)
     integer_digits = max(0, len(digits) + exponent)
     significant_digits = len(digits)
@@ -106,7 +130,8 @@ def to_api_string(amount) -> str:
     """
     amount = parse_decimal(amount)
     if amount.is_zero():
-        amount = abs(amount)
+        amount = amount.copy_abs()
+    # format(..., "f") without a precision never rounds.
     return format(amount, "f")
 
 
@@ -120,13 +145,13 @@ def ofx_amount_to_nature(amount) -> tuple[Decimal, str]:
     """
     amount = parse_decimal(amount)
     nature = INCOME if amount > 0 else EXPENSE
-    return abs(amount), nature
+    return amount.copy_abs(), nature
 
 
 def to_sure_entry_amount(amount, nature: str) -> Decimal:
     """Signed amount in Sure's entry convention (positive = outflow)."""
-    amount = abs(parse_decimal(amount))
-    return -amount if nature == INCOME else amount
+    amount = parse_decimal(amount).copy_abs()
+    return amount.copy_negate() if nature == INCOME else amount
 
 
 # Minor units per currency for interpreting Sure's ``*_amount_cents`` fields
@@ -173,7 +198,8 @@ def sure_entry_amount_from_payload(payload: dict):
         # signed_amount_cents is positive for income, i.e. the opposite of the
         # entry convention.
         digits = minor_unit_digits(payload.get("currency"))
-        return -Decimal(cents).scaleb(-digits), MINOR_UNIT
+        # Built from a string so no context rounding can apply.
+        return Decimal(f"{-cents}E-{digits}"), MINOR_UNIT
 
     localized = payload.get("amount")
     if isinstance(localized, str):
@@ -217,9 +243,26 @@ def amounts_match(expected, actual, precision, currency=None) -> bool:
         return False
     if precision == EXACT:
         return expected == actual
-    quantum = Decimal(1).scaleb(-minor_unit_digits(currency))
-    exp_q = expected.quantize(quantum, rounding=ROUND_HALF_UP)
-    act_q = actual.quantize(quantum, rounding=ROUND_HALF_UP)
+    minor = minor_unit_digits(currency)
+    quantum = Decimal(f"1E-{minor}")
+    exp_q = _quantize_half_up(expected, quantum, minor)
+    act_q = _quantize_half_up(actual, quantum, minor)
     if precision == UNSIGNED_MINOR_UNIT:
-        return abs(exp_q) == abs(act_q)
+        return exp_q.copy_abs() == act_q.copy_abs()
     return exp_q == act_q
+
+
+def _quantize_half_up(value: Decimal, quantum: Decimal, minor: int) -> Decimal:
+    """Round to ``quantum`` half-up in a private context with enough digits.
+
+    The result has at most ``integer digits + minor`` digits, so a precision
+    of ``len(digits) + |exponent| + minor + 1`` can never overflow, whatever
+    the ambient context says.
+    """
+    _sign, digits, exponent = value.as_tuple()
+    context = Context(
+        prec=len(digits) + abs(exponent) + minor + 1,
+        rounding=ROUND_HALF_UP,
+        traps=[InvalidOperation],
+    )
+    return value.quantize(quantum, context=context)
