@@ -5,7 +5,7 @@ import tempfile
 # Configure the app before importing any app module.
 _TMP = tempfile.mkdtemp(prefix="sure-sync-redact-")
 os.environ.setdefault("API_URL", "http://sure.invalid/api/v1/")
-os.environ["API_KEY"] = "sk_live_SUPERSECRETKEY123"
+os.environ["API_KEY"] = "synthetic-redaction-test-key-0123456789"
 os.environ.setdefault("DATA_PATH", _TMP)
 
 from types import SimpleNamespace  # noqa: E402
