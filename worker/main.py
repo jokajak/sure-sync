@@ -1,19 +1,26 @@
 import os
 import time
-from watchdog.observers.polling import PollingObserver as Observer
+
 from handlers.ofx_handler import OFXHandler
-from core.helpers.logger import log
-from core.helpers.file import apply_umask
-from core.config import CONSUME_PATH, PROCESSED_DIR, FAILED_DIR, API_URL, API_KEY, DATA_PATH
-from core.db import init_db
-from core.services.transaction_service import truncate_transactions
+from parsers.parser import Parser
+from processors.ofx_processor import OFXProcessor
+from watchdog.observers.polling import PollingObserver as Observer
+
 from core.clients.api_client import ApiClient
+from core.config import (
+    API_KEY,
+    API_URL,
+    CONSUME_PATH,
+    DATA_PATH,
+    FAILED_DIR,
+    PROCESSED_DIR,
+)
+from core.db import init_db
+from core.helpers.file import apply_umask
+from core.helpers.logger import log
 from core.models.stats import AppStats
 from core.services.account_service import get_accounts
 from core.services.mapping_validation import validate_mappings
-from processors.ofx_processor import OFXProcessor
-from parsers.parser import Parser
-from datetime import datetime
 
 # Restrict permissions of files we create (stats.json, sqlite db, archives)
 apply_umask()
@@ -40,13 +47,12 @@ log(f"Failed directory    : {CONSUME_PATH}/failed")
 parser = Parser()
 api_client = ApiClient(base_url=API_URL, api_key=API_KEY)
 
-truncate_transactions()
 init_db()
 
 # Fetching Sure account information
 log("Fetching Sure account information")
 sure_accounts = api_client.get_accounts()
-sure_account_ids = {a['id'] for a in sure_accounts}
+sure_account_ids = {a["id"] for a in sure_accounts}
 log(f"Found {len(sure_accounts)} Sure accounts")
 
 # Retrieve the mapped accounts
@@ -69,27 +75,18 @@ stats.save(os.path.join(DATA_PATH, "stats.json"))
 
 # ofx processor
 processor = OFXProcessor(
-    parser=parser,
-    api_client=api_client,
-    valid_mappings=valid_mappings,
-    stats=stats
+    parser=parser, api_client=api_client, valid_mappings=valid_mappings, stats=stats
 )
 
 # Watcher
-handler = OFXHandler(
-    processor.process
-)
+handler = OFXHandler(processor.process)
 
 # Process files already waiting
 handler.process_existing_files(CONSUME_PATH)
 
 observer = Observer()
 
-observer.schedule(
-    handler,
-    CONSUME_PATH,
-    recursive=False
-)
+observer.schedule(handler, CONSUME_PATH, recursive=False)
 
 observer.start()
 

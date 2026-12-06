@@ -3,6 +3,8 @@ services:
     build: 
       context: .
       target: worker-stage
+      args:
+        INSTALL_POSTGRES: "${INSTALL_POSTGRES:-false}"
     container_name: sure-sync-worker
     # Run as a non-root user. Host CONSUME_PATH and DATA_PATH must be owned
     # (writable) by this uid/gid, e.g. `sudo chown -R 1000:1000 ./data ./consume`.
@@ -11,6 +13,7 @@ services:
       - .env
     environment:
       - CONSUME_PATH=/app/consume
+      - DATA_PATH=/app/data
       - PROCESSED_DIR=/app/consume/processed
       - FAILED_DIR=/app/consume/failed
     volumes:
@@ -22,11 +25,15 @@ services:
     build: 
       context: .
       target: web-stage
+      args:
+        INSTALL_POSTGRES: "${INSTALL_POSTGRES:-false}"
     container_name: sure-sync-web
     # Must match the worker so both can read/write the 0600 files in DATA_PATH.
     user: "${PUID:-1000}:${PGID:-1000}"
     env_file:
       - .env
+    environment:
+      - DATA_PATH=/app/data
     ports:
       # Bound to localhost only. To expose on your LAN deliberately, set
       # DASHBOARD_USERNAME/DASHBOARD_PASSWORD in .env and change this to

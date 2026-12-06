@@ -9,6 +9,7 @@ services:
       - .env
     environment:
       - CONSUME_PATH=/app/consume
+      - DATA_PATH=/app/data
       - PROCESSED_DIR=/app/consume/processed
       - FAILED_DIR=/app/consume/failed
     volumes:
@@ -23,6 +24,8 @@ services:
     user: "${PUID:-1000}:${PGID:-1000}"
     env_file:
       - .env
+    environment:
+      - DATA_PATH=/app/data
     ports:
       # Bound to localhost only. To expose on your LAN deliberately, set
       # DASHBOARD_USERNAME/DASHBOARD_PASSWORD in .env and change this to
