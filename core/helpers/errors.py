@@ -33,6 +33,10 @@ SURE_IDEMPOTENCY_NOT_CONFIRMED = f"{SURE_IDEMPOTENCY_UNSUPPORTED}:probe"
 SURE_REPLAY_MISMATCH = "sure_replay_mismatch"
 # A transaction failed local validation before any request was made.
 INVALID_TRANSACTION = "invalid_transaction"
+# A final-name statement never became ready (no closing OFX root, junk after
+# it, ...) and stayed unchanged for the quarantine period: it was moved to
+# failed/ without being parsed or sent to Sure.
+INTAKE_INCOMPLETE = "intake_incomplete"
 
 
 class SafeError(ValueError):
@@ -127,6 +131,7 @@ SAFE_ERROR_RE = re.compile(
             re.escape(SURE_IDEMPOTENCY_UNSUPPORTED) + r"(?::probe)?",
             re.escape(INVALID_TRANSACTION),
             re.escape(SURE_REPLAY_MISMATCH),
+            re.escape(INTAKE_INCOMPLETE),
         )
     )
 )

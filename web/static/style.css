@@ -95,6 +95,10 @@ body {
     background: #ef4444;
 }
 
+.deferred .dot {
+    background: #f59e0b;
+}
+
 /* Text */
 .inline-label {
     font-size: 12px;

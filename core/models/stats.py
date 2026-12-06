@@ -12,6 +12,12 @@ from core.helpers.labels import (  # noqa: F401 - re-exported
 from core.helpers.logger import log
 
 
+def _sanitize_count(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
 @dataclass
 class Metric:
     processed: int = 0
@@ -34,6 +40,9 @@ class AppStats:
     accounts: List[Account] = field(default_factory=list)
     last_file: str = "-"
     last_error: str = "-"
+    # Statements currently waiting in the inbox because they never became
+    # ready (a gauge, not a cumulative count; reset when the worker starts).
+    deferred: int = 0
 
     @classmethod
     def load(cls, file_path: str, valid_mappings: dict | None = None) -> "AppStats":
@@ -94,6 +103,7 @@ class AppStats:
             # only values matching the strict label / error-code grammars.
             last_file=sanitize_stored_file_label(stats_data.get("last_file", "-")),
             last_error=sanitize_stored_error(stats_data.get("last_error", "-")),
+            deferred=_sanitize_count(stats_data.get("deferred", 0)),
         )
 
     def on_success(self, file_name: str, file_path: str):
@@ -120,11 +130,20 @@ class AppStats:
         self.last_error = sanitize_stored_error(category)
         self.save(file_path)
 
+    def set_deferred(self, count: int, file_path: str):
+        """Record how many inbox statements are deferred; save only on change."""
+        count = _sanitize_count(count)
+        if count == self.deferred:
+            return
+        self.deferred = count
+        self.save(file_path)
+
     def save(self, file_path: str):
         data = asdict(self)
         # Validate again at the write boundary, whoever set these fields.
         data["last_file"] = sanitize_stored_file_label(self.last_file)
         data["last_error"] = sanitize_stored_error(self.last_error)
+        data["deferred"] = _sanitize_count(self.deferred)
         try:
             write_json(file_path, data)
         except Exception as error:

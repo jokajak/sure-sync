@@ -12,6 +12,7 @@ async function updateStats() {
         document.getElementById('files-processed').innerText = stats.metrics.processed || 0
         document.getElementById('files-success').innerText = stats.metrics.success || 0
         document.getElementById('files-failed').innerText = stats.metrics.failed || 0
+        document.getElementById('files-deferred').innerText = stats.deferred || 0
     } catch (error) {
     } finally {
         setTimeout(updateStats, pollingInterval);

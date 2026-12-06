@@ -110,6 +110,7 @@ Edit `.env` to set your Sure API credentials and folder paths. The main `.env` v
 | `PUID` / `PGID` | Host uid/gid the containers run as (host folders must be owned by it) | `1000` |
 | `DASHBOARD_USERNAME` / `DASHBOARD_PASSWORD` | Optional HTTP Basic auth for the dashboard (recommended) | `admin` / `long-random-password` |
 | `LOG_SENSITIVE` | Log full transaction details for debugging (default `false`) | `false` |
+| `INTAKE_QUARANTINE_SECONDS` | Move an unchanged statement that never becomes ready to `failed/` after this many seconds; `0` disables (default `600`, see [docs/inbox-readiness.md](./docs/inbox-readiness.md)) | `600` |
 
 > Run `chmod 600 .env` and never commit it. See [docs/security.md](./docs/security.md) for authentication, log redaction, file permissions, backups and retention of archived statements.
 
