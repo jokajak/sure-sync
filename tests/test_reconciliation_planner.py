@@ -85,7 +85,10 @@ def test_same_ref_in_two_currencies_matches_only_within_each_currency():
     euro = replace(KEY, currency="EUR")
     decisions = plan_reconciliation(
         [Observation("usd", KEY, "same"), Observation("eur", euro, "same")],
-        [Canonical("previous-eur", euro, "same"), Canonical("previous-usd", KEY, "same")],
+        [
+            Canonical("previous-eur", euro, "same"),
+            Canonical("previous-usd", KEY, "same"),
+        ],
     ).decisions
     assert [(row.outcome, row.canonical_ids) for row in decisions] == [
         (Outcome.MATCH, ("previous-usd",)),
