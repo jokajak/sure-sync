@@ -412,10 +412,12 @@ def test_apply_plan_is_atomic(engine, monkeypatch):
             raise RuntimeError("simulated crash")
         return uuid.UUID(int=len(calls), version=4)
 
-    monkeypatch.setattr(prov.uuid, "uuid4", crash)
-    with pytest.raises(RuntimeError):
-        prov.apply_plan(engine, imported.id, rows, plan)
-    monkeypatch.undo()
+    # Scope the patch: monkeypatch.undo() would also revert fixture patches
+    # (such as DATA_PATH) that teardown still relies on.
+    with monkeypatch.context() as patch:
+        patch.setattr(prov.uuid, "uuid4", crash)
+        with pytest.raises(RuntimeError):
+            prov.apply_plan(engine, imported.id, rows, plan)
 
     assert prov.get_import(engine, imported.id).outcome == ImportOutcome.PENDING
     assert table_count(engine, "import_observation") == 0
