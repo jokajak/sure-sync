@@ -19,7 +19,9 @@ flow can decide disposition without losing the source evidence.
   resolver. It uses an unambiguous `BANKACCTFROM` or `CCACCTFROM` of the matching
   statement kind. Bank evidence can include `ACCTTYPE`, `BRANCHID` and
   `ACCTKEY`; card evidence can include `ACCTKEY`. Optional fields are not
-  inferred. A unique FI in the sign-on response may supply `ORG` and `FID`;
+  inferred. Correctly scoped transfer-recipient fields in a transaction are
+  not source evidence; other off-aggregate identity fields remain ambiguous.
+  A unique FI in the sign-on response may supply `ORG` and `FID`;
   neither legacy metadata nor `INTU.BID` is a fallback for the resolver.
   `account_evidence_status` is `observed`, `missing` or `ambiguous`. Only
   `observed` provides an object, which can still lack fields required by the

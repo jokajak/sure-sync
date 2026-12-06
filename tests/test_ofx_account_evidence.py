@@ -162,3 +162,79 @@ def test_missing_account_from_aggregate_provides_no_evidence(read_source):
     )
     assert source["account_evidence_status"] == "missing"
     assert source["account_evidence"] is None
+
+
+@pytest.mark.filterwarnings("ignore::bs4.XMLParsedAsHTMLWarning")
+@pytest.mark.parametrize(
+    ("fixture", "binding", "transaction_type", "recipient"),
+    [
+        (
+            "legacy-bank.qfx",
+            BANK_SCOPE,
+            b"<TRNTYPE>DEBIT",
+            b"<BANKACCTTO><BANKID>777000010\n<ACCTID>00000999\n"
+            b"<ACCTTYPE>SAVINGS\n</BANKACCTTO>",
+        ),
+        (
+            "xml-card.qfx",
+            CARD_SCOPE,
+            b"<TRNTYPE>DEBIT",
+            b"<CCACCTTO><ACCTID>00000999</ACCTID><ACCTKEY>77</ACCTKEY></CCACCTTO>",
+        ),
+    ],
+)
+def test_transfer_recipient_is_not_source_evidence(
+    read_source, fixture, binding, transaction_type, recipient
+):
+    source = read_source(
+        fixture,
+        lambda payload: payload.replace(transaction_type, b"<TRNTYPE>XFER").replace(
+            b"</STMTTRN>", recipient + b"</STMTTRN>"
+        ),
+    )
+    assert source["account_evidence_status"] == "observed"
+    assert source["account_evidence"] == binding
+    match = resolve_account(
+        source["account_evidence"], [AccountBinding(binding, "source")]
+    )
+    assert match.sure_account_id == "source"
+    wrong = replace(binding, account_id="00000999")
+    assert (
+        resolve_account(
+            source["account_evidence"], [AccountBinding(wrong, "recipient")]
+        ).reason
+        is AccountResolutionReason.NO_MAPPING
+    )
+
+
+@pytest.mark.filterwarnings("ignore::bs4.XMLParsedAsHTMLWarning")
+@pytest.mark.parametrize(
+    ("fixture", "marker", "identity"),
+    [
+        ("legacy-bank.qfx", b"</BANKACCTFROM>", b"<ACCTID>00000999\n"),
+        (
+            "xml-card.qfx",
+            b"</CCACCTFROM>",
+            b"<CCACCTTO><ACCTID>00000999</ACCTID></CCACCTTO>",
+        ),
+        (
+            "xml-card.qfx",
+            b"</BANKTRANLIST>",
+            b"<CCACCTTO><ACCTID>00000999</ACCTID></CCACCTTO>",
+        ),
+        ("xml-card.qfx", b"</STMTTRN>", b"<ACCTID>00000999</ACCTID>"),
+    ],
+)
+def test_recipient_exception_does_not_accept_stray_identity(
+    read_source, fixture, marker, identity
+):
+    def configure(payload):
+        # Insert inside a transaction or list (before its close), otherwise
+        # after the account aggregate so the field is directly in STMTRS.
+        if marker in (b"</STMTTRN>", b"</BANKTRANLIST>"):
+            return payload.replace(marker, identity + marker)
+        return payload.replace(marker, marker + identity)
+
+    source = read_source(fixture, configure)
+    assert source["account_evidence_status"] == "ambiguous"
+    assert source["account_evidence"] is None

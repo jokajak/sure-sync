@@ -9,6 +9,7 @@ from core.services.account_resolver import SourceAccount
 # OFX 2.2, sections 11.3.1 and 11.3.2.
 _BANK_TYPES = frozenset({"CHECKING", "SAVINGS", "MONEYMRKT", "CREDITLINE", "CD"})
 _AGGREGATES = ("bankacctfrom", "ccacctfrom")
+_RECIPIENT_AGGREGATES = ("bankacctto", "ccacctto")
 _ID_FIELDS = ("acctid", "bankid", "accttype", "branchid", "acctkey")
 
 
@@ -52,6 +53,22 @@ def _institution(statement: Tag) -> tuple[str | None, str | None]:
     return _leaf(fis[0], "org"), _leaf(fis[0], "fid")
 
 
+def _is_transaction_recipient(field: Tag, statement: Tag) -> bool:
+    """A destination is not source evidence, but only in its OFX transaction."""
+    recipient = field.parent
+    if recipient is None or recipient.name not in _RECIPIENT_AGGREGATES:
+        return False
+    transaction = recipient.parent
+    if transaction is None or transaction.name != "stmttrn":
+        return False
+    transactions = transaction.parent
+    return (
+        transactions is not None
+        and transactions.name == "banktranlist"
+        and transactions.parent is statement
+    )
+
+
 def statement_account_evidence(
     statement: Tag,
 ) -> tuple[AccountEvidenceStatus, SourceAccount | None]:
@@ -72,9 +89,13 @@ def statement_account_evidence(
         return AccountEvidenceStatus.AMBIGUOUS, None
 
     try:
-        # A second identity field outside the account aggregate must not
-        # become an alternative merely because the legacy parser found it.
-        if any(tag.parent is not aggregate for tag in statement.find_all(_ID_FIELDS)):
+        # Transfer recipients under STMTTRN are a different account, not
+        # source evidence. Other off-aggregate identity fields remain unsafe.
+        if any(
+            tag.parent is not aggregate
+            and not _is_transaction_recipient(tag, statement)
+            for tag in statement.find_all(_ID_FIELDS)
+        ):
             raise _AmbiguousEvidence
         if kind == "credit_card" and aggregate.find(("bankid", "accttype", "branchid")):
             raise _AmbiguousEvidence
