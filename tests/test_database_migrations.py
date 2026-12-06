@@ -62,14 +62,20 @@ def assert_exact_amounts(engine):
         assert (
             connection.scalar(text("SELECT version_num FROM alembic_version")) == HEAD
         )
-        stored = connection.execute(
-            text('SELECT amount FROM "transaction" WHERE id >= 100 ORDER BY id')
-        ).scalars().all()
+        stored = (
+            connection.execute(
+                text('SELECT amount FROM "transaction" WHERE id >= 100 ORDER BY id')
+            )
+            .scalars()
+            .all()
+        )
     assert stored == expected
     assert all(isinstance(value, str) for value in stored)
     with Session(engine) as session:
         rows = session.exec(
-            select(TransactionDb).where(TransactionDb.id >= 100).order_by(TransactionDb.id)
+            select(TransactionDb)
+            .where(TransactionDb.id >= 100)
+            .order_by(TransactionDb.id)
         ).all()
     assert [row.amount_decimal for row in rows] == [Decimal(v) for v in expected]
 
@@ -96,8 +102,7 @@ def test_legacy_sqlite_preserves_rows_on_repeated_startup(monkeypatch, tmp_path)
 
     with get_engine().connect() as connection:
         assert (
-            connection.scalar(text("SELECT version_num FROM alembic_version"))
-            == HEAD
+            connection.scalar(text("SELECT version_num FROM alembic_version")) == HEAD
         )
         assert connection.scalar(text("SELECT count(*) FROM account")) == 1
         assert connection.scalar(text("SELECT count(*) FROM accountsync")) == 1
@@ -174,8 +179,7 @@ def test_postgres_baseline_and_runtime_writes(monkeypatch):
     assert get_accounts()[0].account_id == "example"
     with engine.connect() as connection:
         assert (
-            connection.scalar(text("SELECT version_num FROM alembic_version"))
-            == HEAD
+            connection.scalar(text("SELECT version_num FROM alembic_version")) == HEAD
         )
 
 
@@ -185,26 +189,35 @@ def test_sqlite_real_amounts_become_exact_text_and_downgrade(monkeypatch, tmp_pa
     migrate("upgrade", "0001_baseline")
     engine = get_engine()
     with engine.begin() as connection:
-        assert connection.exec_driver_sql(
-            "SELECT type FROM pragma_table_info('transaction') WHERE name = 'amount'"
-        ).scalar() == "FLOAT"
+        assert (
+            connection.exec_driver_sql(
+                "SELECT type FROM pragma_table_info('transaction') WHERE name = 'amount'"
+            ).scalar()
+            == "FLOAT"
+        )
         insert_legacy_amounts(connection)
 
     init_db()
     assert_exact_amounts(engine)
     with engine.connect() as connection:
+        assert (
+            connection.exec_driver_sql(
+                "SELECT type FROM pragma_table_info('transaction') WHERE name = 'amount'"
+            ).scalar()
+            == "VARCHAR"
+        )
         assert connection.exec_driver_sql(
-            "SELECT type FROM pragma_table_info('transaction') WHERE name = 'amount'"
-        ).scalar() == "VARCHAR"
-        assert connection.exec_driver_sql(
-            "SELECT DISTINCT typeof(amount) FROM \"transaction\""
+            'SELECT DISTINCT typeof(amount) FROM "transaction"'
         ).scalars().all() == ["text"]
 
     migrate("downgrade", "0001_baseline")
     with engine.connect() as connection:
-        assert connection.exec_driver_sql(
-            "SELECT type FROM pragma_table_info('transaction') WHERE name = 'amount'"
-        ).scalar() == "FLOAT"
+        assert (
+            connection.exec_driver_sql(
+                "SELECT type FROM pragma_table_info('transaction') WHERE name = 'amount'"
+            ).scalar()
+            == "FLOAT"
+        )
         assert connection.execute(
             text('SELECT amount FROM "transaction" ORDER BY id')
         ).scalars().all() == [float(want) for _value, want in LEGACY_AMOUNTS]

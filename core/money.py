@@ -157,8 +157,23 @@ def to_sure_entry_amount(amount, nature: str) -> Decimal:
 # Minor units per currency for interpreting Sure's ``*_amount_cents`` fields
 # (Money::Currency#minor_unit_conversion). Anything not listed uses 2 digits.
 _ZERO_DECIMAL_CURRENCIES = {
-    "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF",
-    "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF",
+    "BIF",
+    "CLP",
+    "DJF",
+    "GNF",
+    "ISK",
+    "JPY",
+    "KMF",
+    "KRW",
+    "PYG",
+    "RWF",
+    "UGX",
+    "UYI",
+    "VND",
+    "VUV",
+    "XAF",
+    "XOF",
+    "XPF",
 }
 _THREE_DECIMAL_CURRENCIES = {"BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"}
 
@@ -173,9 +188,9 @@ def minor_unit_digits(currency) -> int:
 
 
 # Read-back precision levels, see sure_entry_amount_from_payload().
-EXACT = "exact"                      # unrounded stored value, signed
-MINOR_UNIT = "minor_unit"            # rounded to the currency's minor unit, signed
-UNSIGNED_MINOR_UNIT = "unsigned"     # rounded and sign unreliable (localized string)
+EXACT = "exact"  # unrounded stored value, signed
+MINOR_UNIT = "minor_unit"  # rounded to the currency's minor unit, signed
+UNSIGNED_MINOR_UNIT = "unsigned"  # rounded and sign unreliable (localized string)
 
 
 def sure_entry_amount_from_payload(payload: dict):

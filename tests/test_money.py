@@ -40,7 +40,6 @@ from core.money import (  # noqa: E402
     validate_sure_amount,
 )
 
-
 # ---------------------------------------------------------------- parsing
 
 
@@ -64,9 +63,27 @@ def test_parse_decimal_accepts(value, expected):
 
 @pytest.mark.parametrize(
     "value",
-    [0.1, 1.0, True, None, "", "   ", "NaN", "nan", "Infinity", "-inf", "1e5",
-     "$1,234.56", "1,234.56", "1.234,56", "12abc", "--1", "1.2.3",
-     Decimal("NaN"), Decimal("Infinity")],
+    [
+        0.1,
+        1.0,
+        True,
+        None,
+        "",
+        "   ",
+        "NaN",
+        "nan",
+        "Infinity",
+        "-inf",
+        "1e5",
+        "$1,234.56",
+        "1,234.56",
+        "1.234,56",
+        "12abc",
+        "--1",
+        "1.2.3",
+        Decimal("NaN"),
+        Decimal("Infinity"),
+    ],
 )
 def test_parse_decimal_rejects(value):
     with pytest.raises(AmountError):
@@ -90,8 +107,17 @@ def test_to_api_string_is_fixed_point():
 
 @pytest.mark.parametrize(
     "value",
-    ["0", "-0.00", "1.2300", "1.23000000", "0.0001", "-99.9999",
-     "999999999999999", "12345678901.2345", "100000000000000.0"],
+    [
+        "0",
+        "-0.00",
+        "1.2300",
+        "1.23000000",
+        "0.0001",
+        "-99.9999",
+        "999999999999999",
+        "12345678901.2345",
+        "100000000000000.0",
+    ],
 )
 def test_validate_sure_amount_ok(value):
     assert validate_sure_amount(Decimal(value)) == Decimal(value)
@@ -100,12 +126,12 @@ def test_validate_sure_amount_ok(value):
 @pytest.mark.parametrize(
     "value",
     [
-        "0.00001",                # 5 fractional digits
+        "0.00001",  # 5 fractional digits
         "1.23456",
-        "1000000000000000",       # 16 integer digits: beyond decimal(19,4)
-        "123456789012345.6789",   # fits decimal(19,4) but 19 significant
-                                  # digits do not survive Sure's to_f
-        "1234567890123.456",      # 16 significant digits
+        "1000000000000000",  # 16 integer digits: beyond decimal(19,4)
+        "123456789012345.6789",  # fits decimal(19,4) but 19 significant
+        # digits do not survive Sure's to_f
+        "1234567890123.456",  # 16 significant digits
     ],
 )
 def test_validate_sure_amount_rejects(value):
@@ -170,18 +196,18 @@ def test_low_ambient_precision_does_not_change_results():
         ) == (Decimal("-12345.67"), MINOR_UNIT)
         assert amounts_match(amount, Decimal("12345.674"), MINOR_UNIT, "USD")
         assert not amounts_match(amount, Decimal("12345.68"), MINOR_UNIT, "USD")
-        assert amounts_match(
-            amount.copy_negate(), amount, UNSIGNED_MINOR_UNIT, "USD"
-        )
+        assert amounts_match(amount.copy_negate(), amount, UNSIGNED_MINOR_UNIT, "USD")
         # Validation still rejects by the real digit count, not a rounded one.
         with pytest.raises(AmountError):
             validate_sure_amount(Decimal("1.23456"))
 
-        base = FakeBase([{"name": "Pay", "currency": "USD",
-                          "amount_decimal": "-12345.6700"}])
+        base = FakeBase(
+            [{"name": "Pay", "currency": "USD", "amount_decimal": "-12345.6700"}]
+        )
         client = TransactionsClient(base)
-        txn = Transaction("acc-1", "2024-01-02", amount, "Pay",
-                          currency="USD", nature="income")
+        txn = Transaction(
+            "acc-1", "2024-01-02", amount, "Pay", currency="USD", nature="income"
+        )
         assert client.exists(txn) is True
         assert base.gets[0][1]["min_amount"] == "-12345.67"
 
@@ -210,15 +236,20 @@ def test_ofx_amount_to_nature(amount, expected):
         ("directdep", "1500.00", "income"),
         ("debit", "-12.34", "expense"),
         ("pos", "-5.10", "expense"),
-        ("pos", "19.99", "income"),     # refund at point of sale
+        ("pos", "19.99", "income"),  # refund at point of sale
         ("credit", "-3.00", "expense"),  # sign wins over TRNTYPE
     ],
 )
 def test_from_ofx_data_uses_sign(trntype, amount, nature):
     txn = Transaction.from_ofx_data(
         "acc-1",
-        {"type": trntype, "amount": Decimal(amount), "date": None,
-         "description": "x", "currency": "USD"},
+        {
+            "type": trntype,
+            "amount": Decimal(amount),
+            "date": None,
+            "description": "x",
+            "currency": "USD",
+        },
     )
     assert txn.nature == nature
     assert txn.amount == abs(Decimal(amount))
@@ -264,8 +295,13 @@ def test_real_ofx_dep_is_income_and_exact():
     mapped = [
         Transaction.from_ofx_data(
             "acc-1",
-            {"type": t.type, "amount": t.amount, "date": t.date,
-             "description": t.payee, "currency": "USD"},
+            {
+                "type": t.type,
+                "amount": t.amount,
+                "date": t.date,
+                "description": t.payee,
+                "currency": "USD",
+            },
         )
         for t in txns
     ]
@@ -276,8 +312,14 @@ def test_real_ofx_dep_is_income_and_exact():
 
 
 def test_to_json_is_serializable_with_string_amount():
-    txn = Transaction("acc-1", "2024-01-02", Decimal("5.10"), "Coffee",
-                      currency="USD", nature="expense")
+    txn = Transaction(
+        "acc-1",
+        "2024-01-02",
+        Decimal("5.10"),
+        "Coffee",
+        currency="USD",
+        nature="expense",
+    )
     data = txn.to_json()
     assert data["amount"] == "5.10"
     assert data["nature"] == "expense"
@@ -293,9 +335,14 @@ def test_transaction_rejects_float_amount():
 
 
 def test_read_back_prefers_amount_decimal():
-    payload = {"amount": "$1,234.57", "amount_cents": 123457,
-               "signed_amount_cents": -123457, "amount_decimal": "1234.5678",
-               "classification": "expense", "currency": "USD"}
+    payload = {
+        "amount": "$1,234.57",
+        "amount_cents": 123457,
+        "signed_amount_cents": -123457,
+        "amount_decimal": "1234.5678",
+        "classification": "expense",
+        "currency": "USD",
+    }
     assert sure_entry_amount_from_payload(payload) == (Decimal("1234.5678"), EXACT)
 
 
@@ -353,8 +400,14 @@ class FakeBase(BaseClient):
 def test_create_zero_amount_returns_creation_result():
     base = FakeBase()
     client = TransactionsClient(base)
-    txn = Transaction("acc-1", "2024-01-02", Decimal("0.00"), "Fee waived",
-                      currency="USD", nature="expense")
+    txn = Transaction(
+        "acc-1",
+        "2024-01-02",
+        Decimal("0.00"),
+        "Fee waived",
+        currency="USD",
+        nature="expense",
+    )
     result = client.create(txn)
     assert isinstance(result, CreationResult)
     assert result.is_successful and not result.is_duplicate
@@ -374,35 +427,59 @@ def test_create_missing_field_returns_creation_result():
 def test_create_rejects_unrepresentable_amount_without_sending():
     base = FakeBase()
     client = TransactionsClient(base)
-    result = client.create(Transaction("acc-1", "2024-01-02", Decimal("1.23456"), "X",
-                                       currency="USD"))
+    result = client.create(
+        Transaction("acc-1", "2024-01-02", Decimal("1.23456"), "X", currency="USD")
+    )
     assert isinstance(result, CreationResult)
     assert not result.is_successful
     assert base.posts == [] and base.gets == []
 
 
 def test_exists_sends_signed_string_filters_and_compares_exactly():
-    existing = [{"name": "Salary", "currency": "usd", "amount": "$100.10",
-                 "signed_amount_cents": 10010, "amount_decimal": "-100.1000"}]
+    existing = [
+        {
+            "name": "Salary",
+            "currency": "usd",
+            "amount": "$100.10",
+            "signed_amount_cents": 10010,
+            "amount_decimal": "-100.1000",
+        }
+    ]
     base = FakeBase(existing)
     client = TransactionsClient(base)
-    txn = Transaction("acc-1", "2024-01-02", Decimal("100.10"), "Salary",
-                      currency="USD", nature="income")
+    txn = Transaction(
+        "acc-1",
+        "2024-01-02",
+        Decimal("100.10"),
+        "Salary",
+        currency="USD",
+        nature="income",
+    )
     assert client.exists(txn) is True
     params = base.gets[0][1]
     assert params["min_amount"] == "-100.10"
     assert params["type"] == "income"
 
-    other = Transaction("acc-1", "2024-01-02", Decimal("100.1001"), "Salary",
-                        currency="USD", nature="income")
+    other = Transaction(
+        "acc-1",
+        "2024-01-02",
+        Decimal("100.1001"),
+        "Salary",
+        currency="USD",
+        nature="income",
+    )
     assert client.exists(other) is False
 
 
 def test_exists_handles_missing_currency():
     base = FakeBase([{"name": "X", "currency": None, "amount_decimal": "1.00"}])
     client = TransactionsClient(base)
-    assert client.exists(Transaction("acc-1", "2024-01-02", Decimal("1"), "X",
-                                     currency="USD")) is False
+    assert (
+        client.exists(
+            Transaction("acc-1", "2024-01-02", Decimal("1"), "X", currency="USD")
+        )
+        is False
+    )
     assert client.exists(Transaction("acc-1", "2024-01-02", Decimal("1"), "X")) is True
 
 
@@ -423,14 +500,21 @@ class SureFilteringBase(FakeBase):
 
 
 def _deposit():
-    return Transaction("acc-1", "2024-01-02", Decimal("100.10"), "Salary",
-                       currency="USD", nature="income")
+    return Transaction(
+        "acc-1",
+        "2024-01-02",
+        Decimal("100.10"),
+        "Salary",
+        currency="USD",
+        nature="income",
+    )
 
 
 def test_create_flags_legacy_opposite_sign_row_for_review_without_posting():
     # Pre-#3 releases posted this DEP as an expense (positive entry amount).
-    base = SureFilteringBase([{"name": "Salary", "currency": "USD",
-                               "amount_decimal": "100.1000"}])
+    base = SureFilteringBase(
+        [{"name": "Salary", "currency": "USD", "amount_decimal": "100.1000"}]
+    )
     client = TransactionsClient(base)
 
     result = client.create(_deposit())
@@ -446,18 +530,21 @@ def test_create_flags_legacy_opposite_sign_row_for_review_without_posting():
 
 
 def test_create_same_sign_duplicate_does_not_look_for_legacy_rows():
-    base = SureFilteringBase([
-        {"name": "Salary", "currency": "USD", "amount_decimal": "-100.10"},
-        {"name": "Salary", "currency": "USD", "amount_decimal": "100.10"},
-    ])
+    base = SureFilteringBase(
+        [
+            {"name": "Salary", "currency": "USD", "amount_decimal": "-100.10"},
+            {"name": "Salary", "currency": "USD", "amount_decimal": "100.10"},
+        ]
+    )
     result = TransactionsClient(base).create(_deposit())
     assert (result.is_duplicate, result.status) == (True, DUPLICATE)
     assert len(base.gets) == 1 and base.posts == []
 
 
 def test_create_posts_when_no_candidate_in_either_direction():
-    base = SureFilteringBase([{"name": "Other", "currency": "USD",
-                               "amount_decimal": "100.10"}])
+    base = SureFilteringBase(
+        [{"name": "Other", "currency": "USD", "amount_decimal": "100.10"}]
+    )
     result = TransactionsClient(base).create(_deposit())
     assert (result.is_successful, result.status) == (True, CREATED)
     assert len(base.gets) == 2 and len(base.posts) == 1
@@ -480,12 +567,25 @@ def test_db_round_trip_is_exact(monkeypatch, tmp_path):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'money.db'}")
     init_db()
     engine = get_engine()
-    amounts = [Decimal("5.10"), Decimal("0.0001"), Decimal("12345678901.2345"), Decimal("0")]
+    amounts = [
+        Decimal("5.10"),
+        Decimal("0.0001"),
+        Decimal("12345678901.2345"),
+        Decimal("0"),
+    ]
     for i, amount in enumerate(amounts):
-        txn = Transaction("acc-1", "2024-01-02", amount, f"t{i}",
-                          description=f"t{i}", currency="USD", nature="expense")
+        txn = Transaction(
+            "acc-1",
+            "2024-01-02",
+            amount,
+            f"t{i}",
+            description=f"t{i}",
+            currency="USD",
+            nature="expense",
+        )
         transaction_service.create_transaction(
-            1, txn, CreationResult(is_successful=True, is_duplicate=False))
+            1, txn, CreationResult(is_successful=True, is_duplicate=False)
+        )
 
     with Session(engine) as session:
         rows = session.exec(select(TransactionDb).order_by(TransactionDb.id)).all()

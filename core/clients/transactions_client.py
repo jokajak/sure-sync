@@ -1,5 +1,4 @@
 from core.helpers.logger import log
-from core.models.transaction import Transaction
 from core.models.creation_result import (
     CREATED,
     DUPLICATE,
@@ -8,6 +7,7 @@ from core.models.creation_result import (
     REVIEW_NEEDED,
     CreationResult,
 )
+from core.models.transaction import Transaction
 from core.money import (
     EXPENSE,
     INCOME,
@@ -19,6 +19,7 @@ from core.money import (
     to_sure_entry_amount,
     validate_sure_amount,
 )
+
 
 class TransactionsClient:
     def __init__(self, base_client):
@@ -56,7 +57,9 @@ class TransactionsClient:
         # Example: "$1,234.56" -> Decimal("1234.56"), "1.234,56 €" -> Decimal("1234.56")
         return parse_localized_amount(amount_str)
 
-    def list_transactions_by_date(self, from_date, to_date, account_ids=None, transaction_type=None):
+    def list_transactions_by_date(
+        self, from_date, to_date, account_ids=None, transaction_type=None
+    ):
         params = {
             "start_date": from_date.strftime("%Y-%m-%d"),
             "end_date": to_date.strftime("%Y-%m-%d"),
@@ -128,9 +131,13 @@ class TransactionsClient:
                 existing_amount, precision = sure_entry_amount_from_payload(existing)
 
                 if (
-                    normalize_name(existing.get("name")) == normalize_name(transaction.name)
-                    and normalize_currency(existing.get("currency")) == normalize_currency(transaction.currency)
-                    and amounts_match(amount, existing_amount, precision, transaction.currency)
+                    normalize_name(existing.get("name"))
+                    == normalize_name(transaction.name)
+                    and normalize_currency(existing.get("currency"))
+                    == normalize_currency(transaction.currency)
+                    and amounts_match(
+                        amount, existing_amount, precision, transaction.currency
+                    )
                 ):
                     return True
 
@@ -141,18 +148,33 @@ class TransactionsClient:
         return False
 
     def create(self, transaction: Transaction) -> CreationResult:
-        required = [transaction.account_id, transaction.date, transaction.amount, transaction.name]
+        required = [
+            transaction.account_id,
+            transaction.date,
+            transaction.amount,
+            transaction.name,
+        ]
         # An amount of 0 is valid; only None / blank values count as missing.
-        if any(value is None or (isinstance(value, str) and not value.strip()) for value in required):
+        if any(
+            value is None or (isinstance(value, str) and not value.strip())
+            for value in required
+        ):
             log(f"[ERROR] Missing required transaction fields: {required}")
-            return CreationResult(is_successful=False, is_duplicate=False, message="Missing required transaction fields", status=INVALID)
-            #raise ValueError("Missing required transaction fields")
+            return CreationResult(
+                is_successful=False,
+                is_duplicate=False,
+                message="Missing required transaction fields",
+                status=INVALID,
+            )
+            # raise ValueError("Missing required transaction fields")
 
         try:
             validate_sure_amount(transaction.amount)
         except AmountError as e:
             log(f"[ERROR] Unsupported transaction amount: {e}")
-            return CreationResult(is_successful=False, is_duplicate=False, message=str(e), status=INVALID)
+            return CreationResult(
+                is_successful=False, is_duplicate=False, message=str(e), status=INVALID
+            )
 
         # checking if the transaction exists
         if self.exists(transaction):
@@ -165,7 +187,12 @@ class TransactionsClient:
                 f"Nature: {transaction.nature}"
             )
 
-            return CreationResult(is_successful=True, is_duplicate=True, message="Duplicate transaction", status=DUPLICATE)
+            return CreationResult(
+                is_successful=True,
+                is_duplicate=True,
+                message="Duplicate transaction",
+                status=DUPLICATE,
+            )
 
         if self.legacy_opposite_sign_candidate(transaction):
             # Do not post and do not touch the remote row. Deliberately no
@@ -194,5 +221,10 @@ class TransactionsClient:
 
         response = self.base.post("/transactions", json=payload)
         log(f"Transaction created: {response}")
-        #return response.get("transaction", response)
-        return CreationResult(is_successful=True, is_duplicate=False, message="Transaction created successfully", status=CREATED)
+        # return response.get("transaction", response)
+        return CreationResult(
+            is_successful=True,
+            is_duplicate=False,
+            message="Transaction created successfully",
+            status=CREATED,
+        )

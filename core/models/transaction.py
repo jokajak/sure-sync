@@ -9,6 +9,7 @@ from core.money import (
     validate_sure_amount,
 )
 
+
 class Transaction:
     def __init__(
         self,
@@ -22,10 +23,10 @@ class Transaction:
         category_id: str = None,
         merchant_id: str = None,
         nature: str = "expense",
-        tag_ids: list[str] = None
+        tag_ids: list[str] = None,
     ):
         self.account_id = account_id
-        self.date = date #YYYY-MM-DD
+        self.date = date  # YYYY-MM-DD
         # Exact amount; never a float. Sent to Sure as an absolute value
         # together with an explicit nature so Sure's sign handling is
         # deterministic.
@@ -64,14 +65,14 @@ class Transaction:
             data["tag_ids"] = self.tag_ids
 
         return data
-    
+
     @classmethod
     def from_ofx_data(cls, sure_account_id, data):
         txn_date = data.get("date")
 
         if isinstance(txn_date, datetime):
             txn_date = txn_date.date().isoformat()
-        
+
         # The sign of OFX TRNAMT is authoritative (positive = money into the
         # account); TRNTYPE (dep, debit, pos, int, ...) is only a hint and is
         # inconsistent across banks, so it is not used for the nature.
@@ -90,8 +91,7 @@ class Transaction:
             name=txn_description,
             description=txn_description,
             nature=txn_nature,
-            currency=data.get("currency")
+            currency=data.get("currency"),
         )
 
         return transaction
-
