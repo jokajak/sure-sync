@@ -6,7 +6,6 @@ import pytest
 from ofxparse import OfxParserException
 from watchdog.events import DirCreatedEvent, FileCreatedEvent
 
-
 FIXTURES = Path(__file__).parent / "fixtures" / "qfx"
 
 
@@ -31,7 +30,9 @@ def test_existing_statements_use_the_same_parser(worker_entry_points, tmp_path, 
         source.replace("Test Merchant", "Café Example").encode("cp1252")
     )
     parsed = []
-    handler_type(lambda path: parsed.extend(parser.parse(path))).process_existing_files(tmp_path)
+    handler_type(lambda path: parsed.extend(parser.parse(path))).process_existing_files(
+        tmp_path
+    )
 
     (row,) = parsed
     expected = {
@@ -51,12 +52,16 @@ def test_existing_statements_use_the_same_parser(worker_entry_points, tmp_path, 
 
 @pytest.mark.filterwarnings("ignore::bs4.XMLParsedAsHTMLWarning")
 @pytest.mark.parametrize("byte_prefix", [b"", b"\xef\xbb\xbf"])
-def test_new_qfx_card_statement_preserves_parsed_fields(worker_entry_points, tmp_path, byte_prefix):
+def test_new_qfx_card_statement_preserves_parsed_fields(
+    worker_entry_points, tmp_path, byte_prefix
+):
     handler_type, parser = worker_entry_points
     path = tmp_path / "credit-card.QFX"
     path.write_bytes(byte_prefix + (FIXTURES / "xml-card.qfx").read_bytes())
     parsed = []
-    handler_type(lambda p: parsed.extend(parser.parse(p))).on_created(FileCreatedEvent(str(path)))
+    handler_type(lambda p: parsed.extend(parser.parse(p))).on_created(
+        FileCreatedEvent(str(path))
+    )
 
     (row,) = parsed
     assert row["account_id"] == "000004321"

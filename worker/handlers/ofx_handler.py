@@ -1,9 +1,8 @@
 import os
 import time
 
-from watchdog.events import FileSystemEventHandler
-
 from parsers.parser import is_ofx_statement
+from watchdog.events import FileSystemEventHandler
 
 
 class OFXHandler(FileSystemEventHandler):

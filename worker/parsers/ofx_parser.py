@@ -3,6 +3,7 @@ from io import BytesIO
 
 from ofxparse import OfxParser as OfxLibParser
 
+
 class OfxParser:
     def parse(self, file_path):
         # Let ofxparse decode legacy SGML statements using their own headers
@@ -21,15 +22,17 @@ class OfxParser:
         data = []
         for account in ofx.accounts:
             for transaction in account.statement.transactions:
-                data.append({
-                    "bank_id":account.routing_number,
-                    "account_id": account.account_id,
-                    "transaction_id": transaction.id,
-                    "type": transaction.type,
-                    "date": transaction.date,
-                    "amount": transaction.amount,
-                    "description": transaction.memo,
-                    "payee": getattr(transaction, "payee", None),
-                    "currency": account.statement.currency
-                })
+                data.append(
+                    {
+                        "bank_id": account.routing_number,
+                        "account_id": account.account_id,
+                        "transaction_id": transaction.id,
+                        "type": transaction.type,
+                        "date": transaction.date,
+                        "amount": transaction.amount,
+                        "description": transaction.memo,
+                        "payee": getattr(transaction, "payee", None),
+                        "currency": account.statement.currency,
+                    }
+                )
         return data
