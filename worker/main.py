@@ -1,9 +1,9 @@
 import os
-import time
 
 from handlers.ofx_handler import OFXHandler
 from parsers.parser import Parser
 from processors.ofx_processor import OFXProcessor
+from watch_loop import run_watch_loop
 from watchdog.observers.polling import PollingObserver as Observer
 
 from core.clients.api_client import ApiClient
@@ -13,6 +13,7 @@ from core.config import (
     CONSUME_PATH,
     DATA_PATH,
     FAILED_DIR,
+    INTAKE_QUARANTINE_SECONDS,
     PROCESSED_DIR,
 )
 from core.db import init_db
@@ -70,8 +71,11 @@ log(f"{len(valid_mappings)} valid account mappings will be used")
 if invalid_mappings:
     log(f"{len(invalid_mappings)} account mapping(s) are invalid and will be skipped")
 
-stats = AppStats.load(os.path.join(DATA_PATH, "stats.json"), valid_mappings)
-stats.save(os.path.join(DATA_PATH, "stats.json"))
+stats_path = os.path.join(DATA_PATH, "stats.json")
+stats = AppStats.load(stats_path, valid_mappings)
+# The deferred count describes this run's inbox; the startup scan rebuilds it.
+stats.deferred = 0
+stats.save(stats_path)
 
 # ofx processor
 processor = OFXProcessor(
@@ -79,7 +83,14 @@ processor = OFXProcessor(
 )
 
 # Watcher
-handler = OFXHandler(processor.process, inbox=CONSUME_PATH)
+handler = OFXHandler(
+    processor.process,
+    inbox=CONSUME_PATH,
+    failed_dir=FAILED_DIR,
+    quarantine_seconds=INTAKE_QUARANTINE_SECONDS,
+    stats=stats,
+    stats_path=stats_path,
+)
 
 observer = Observer()
 
@@ -93,8 +104,8 @@ log(f"Watching directory: {CONSUME_PATH}")
 try:
     # Subscribe before scanning so new arrivals are not missed in between.
     handler.process_existing_files(CONSUME_PATH)
-    while True:
-        time.sleep(1)
+    # Stuck statements produce no events: the loop re-checks them periodically.
+    run_watch_loop(handler)
 
 except KeyboardInterrupt:
     pass

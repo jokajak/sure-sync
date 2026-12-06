@@ -73,12 +73,19 @@ def check_archive_destination(dest_path: str | Path) -> None:
         ) from None
 
 
-def move(src_path: str | Path, dest_path: str | Path) -> Path:
+def move(
+    src_path: str | Path,
+    dest_path: str | Path,
+    *,
+    expected_identity: tuple[int, int, int, int, int] | None = None,
+) -> Path:
     """Archive a regular file privately, without overwriting an existing archive.
 
     Stage on the archive's volume, then publish with a no-replace hard link.
     If the share cannot provide the required filesystem operations, fail
     closed rather than exposing a partial archive or removing the input.
+    With ``expected_identity`` (device, inode, size, mtime_ns, ctime_ns), the
+    opened file must still be that object, or nothing is archived.
     """
     source = Path(src_path)
     requested = Path(dest_path)
@@ -89,6 +96,11 @@ def move(src_path: str | Path, dest_path: str | Path) -> Path:
             initial = os.fstat(original.fileno())
             if not stat.S_ISREG(initial.st_mode):
                 raise OSError("Archive source is not a regular file")
+            if (
+                expected_identity is not None
+                and _source_identity(initial) != expected_identity
+            ):
+                raise OSError("Archive source is not the expected file")
             _make_private_directories(destination.parent)
             with tempfile.NamedTemporaryFile(
                 dir=destination.parent, prefix=".sure-archive-", delete=False
