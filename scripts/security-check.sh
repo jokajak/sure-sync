@@ -7,10 +7,16 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 status=0
 # Scan every tracked Python file outside tests/, so new packages are covered.
+# Enumerate into a file with a checked command: a process substitution would
+# hide a failed or partial listing and let the gate pass on a subset.
+if ! git ls-files -z -- '*.py' ':!:tests/**' >"$scratch/python-files"; then
+  echo "Python scan errored (tool failure): could not list tracked Python files."
+  exit 1
+fi
 python_files=()
 while IFS= read -r -d '' file; do
   python_files+=("$file")
-done < <(git ls-files -z -- '*.py' ':!:tests/**')
+done <"$scratch/python-files"
 if (( ${#python_files[@]} == 0 )); then
   echo "No Python files to review."
 else
