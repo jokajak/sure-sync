@@ -66,10 +66,13 @@ Every PR is labelled `dependencies`. PR titles follow the commit conventions in
 the base image (they ship in the images), `chore(deps):` for dev tools, CI
 images and actions.
 
-Renovate automerges only patch and digest updates, and only after all status
-checks pass (`platformAutomerge` is off, so Renovate itself checks the
-branch). It never automerges `ofxparse`, `sqlmodel`, `sqlalchemy`, `alembic`,
-`psycopg*`, Python base-image minor/major bumps, or lock file maintenance.
+Renovate **only opens PRs**: `automerge` is `false` for every update, and a
+maintainer reviews and merges each one. Passing CI is not merge approval.
+Enabling automerge for any update type requires an explicit opt-in from the
+repository owner in a separate, reviewed change to `renovate.json`. Even then,
+`ofxparse`, `sqlmodel`, `sqlalchemy`, `alembic`, `psycopg*` (parsing and
+database behaviour) and Python base-image minor/major bumps should stay manual.
+They already get their own PRs instead of joining a group.
 
 The Dependency Dashboard issue lists pending, rate-limited and failed updates.
 Triage it weekly:

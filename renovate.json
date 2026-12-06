@@ -16,7 +16,7 @@
   "prConcurrentLimit": 5,
   "prHourlyLimit": 2,
   "semanticCommits": "enabled",
-  "platformAutomerge": false,
+  "automerge": false,
   "pip-compile": {
     "managerFilePatterns": [
       "/(^|/)requirements(-[a-z0-9]+)?\\.lock$/"
@@ -38,7 +38,6 @@
     "schedule": [
       "before 6am on monday"
     ],
-    "automerge": false,
     "semanticCommitType": "deps",
     "semanticCommitScope": "python"
   },
@@ -112,15 +111,7 @@
       "groupName": "GitHub Actions non-major"
     },
     {
-      "description": "Automerge patch and digest updates once all status checks pass",
-      "matchUpdateTypes": [
-        "patch",
-        "digest"
-      ],
-      "automerge": true
-    },
-    {
-      "description": "Parsing and database behaviour: always review by hand",
+      "description": "Parsing and database behaviour: separate PRs, reviewed by hand",
       "matchPackageNames": [
         "ofxparse",
         "sqlmodel",
@@ -128,7 +119,6 @@
         "alembic",
         "/^psycopg/"
       ],
-      "automerge": false,
       "groupName": null
     },
     {
@@ -144,7 +134,6 @@
         "minor",
         "major"
       ],
-      "automerge": false,
       "groupName": null
     },
     {
