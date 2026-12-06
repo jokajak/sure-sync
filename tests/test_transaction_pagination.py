@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, make_url, text
 from sqlmodel import Session
 
+from core import config
 from core.db import get_engine
 from core.models.transaction_db import Transaction
 
@@ -27,6 +28,10 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'pagination.db'}")
     monkeypatch.setenv("DASHBOARD_USERNAME", AUTH[0])
     monkeypatch.setenv("DASHBOARD_PASSWORD", AUTH[1])
+    # web.app constructs an API client during import; even its placeholder
+    # config must be present when run without the ingestion fixture.
+    monkeypatch.setattr(config, "API_URL", "https://sure.invalid/api/v1")
+    monkeypatch.setattr(config, "API_KEY", "synthetic-pagination-fixture")
     web = import_module("web.app")
     monkeypatch.setattr(web, "api_client", StubSure())
     with TestClient(web.app) as test_client:
@@ -191,6 +196,10 @@ def test_postgres_keysets_ties_in_both_directions_and_offset_bounds(monkeypatch)
     monkeypatch.setenv("PGTZ", "America/New_York")
     monkeypatch.setenv("DASHBOARD_USERNAME", AUTH[0])
     monkeypatch.setenv("DASHBOARD_PASSWORD", AUTH[1])
+    # web.app constructs an API client during import; even its placeholder
+    # config must be present when run without the ingestion fixture.
+    monkeypatch.setattr(config, "API_URL", "https://sure.invalid/api/v1")
+    monkeypatch.setattr(config, "API_KEY", "synthetic-pagination-fixture")
     web = import_module("web.app")
     monkeypatch.setattr(web, "api_client", StubSure())
 
