@@ -5,6 +5,7 @@ from typing import Optional
 from sqlalchemy import DateTime
 from sqlmodel import Field, SQLModel
 
+from core.helpers.clock import utc_now
 from core.money import parse_decimal
 
 
@@ -24,7 +25,7 @@ class Transaction(SQLModel, table=True):
     message: Optional[str] = Field(default=None)
 
     created_at: datetime = Field(
-        default_factory=datetime.utcnow, sa_type=DateTime(timezone=False)
+        default_factory=utc_now, sa_type=DateTime(timezone=False)
     )
 
     @property
