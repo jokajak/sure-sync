@@ -17,7 +17,7 @@ from core.models.account import Account
 from core.models.transaction_db import Transaction as TransactionDb
 from core.services.account_service import create_account, get_accounts
 
-HEAD = "0002_exact_transaction_amount"
+HEAD = "0003_import_provenance"
 # Legacy REAL amounts as the pre-#3 worker stored them (float(Decimal)), and
 # the text revision 0002 must produce for each: the shortest form that
 # round-trips to the stored double.

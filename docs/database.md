@@ -126,9 +126,135 @@ SQLite data. Keep the old file and perform any cross-engine migration as an
 explicit separate task. Default upstream image tags may not include these
 changes; build this fork's images before enabling the configuration.
 
+## Provenance schema (0003)
+
+Revision `0003_import_provenance` (#5) adds four tables and changes no
+existing table or row. Models are in `core/models/provenance.py`; the only
+code that reads or writes them is `core/services/provenance.py`.
+
+| Table | One row per | Key columns |
+| --- | --- | --- |
+| `statement_import` | statement for one mapped account from one file | `account_id` (FK `account`), `file_sha256`, `source_format`, `profile_name`/`profile_version`, `currency`, `coverage_start`/`coverage_end`/`coverage_complete`, `outcome`, `error_code`, `attempt_count`, `evidence_generation` |
+| `import_observation` | statement row in an import | `import_id`, `row_index`, `row_key`, `posted_on`, `amount` (exact text), `currency`, `description_key`, `stable_ref`, `source_metadata`, `outcome`, `reason`, `canonical_id`, `candidate_ids` |
+| `canonical_transaction` | real transaction | `canonical_id` (uuid4 text, primary key), `account_id`, the fingerprint fields, `stable_ref`, `first_import_id` |
+| `delivery` | canonical transaction sent (or being sent) to Sure | `canonical_id`, `sure_account_id`, `state`, `external_id` (= `canonical_id`), `remote_id`, `attempts`, `last_error_code` |
+
+All timestamps are naive UTC (`core.helpers.clock.utc_now`) in
+`DateTime(timezone=False)` columns. Amounts are signed fixed-point text, as in
+`transaction.amount`.
+
+**Identity.** An import is identified by `(account_id, file_sha256)`, the
+SHA-256 of the file bytes. Filenames and paths are never stored. A canonical
+UUID is generated client-side, never derived from content, never updated, and
+becomes Sure's `external_id` once delivery is wired (#7). The planner's
+`Fingerprint.account` for a local account is `str(account.id)`
+(`provenance.account_key`). The legacy `transaction` log is preserved as is
+and is never read as identity: it carries float-derived amounts and no FITID.
+
+**Import idempotency.** `record_import` returns the existing row for the same
+bytes and account (`created=False`) and increments `attempt_count`; it never
+adds a second row. A `succeeded`/`partial` import is otherwise left
+unchanged, and different metadata for it raises `ImportConflictError`. A
+`pending` or `failed` import holds no observations, so its metadata is
+refreshed and a failed one returns to `pending`. If that changes any planning
+evidence (source format, profile, currency or coverage), `evidence_generation`
+is incremented.
+
+Every change to an existing import (refresh, reopen, attempt count,
+`fail_import`, `apply_plan`'s claim) is a single database-side
+`UPDATE ... WHERE outcome = <read> AND evidence_generation = <read>`, with
+counters incremented in SQL. A refresh that loses that race writes nothing,
+re-reads the row and recomputes; it never reuses a generation for different
+evidence and never reopens an import completed after it was read. This does
+not depend on row locks, which SQLite does not have. `fail_import` accepts an
+optional `evidence_generation` so a failure found under old evidence cannot
+fail a refreshed import.
+
+**Stale plans.** A plan is valid only for the inputs it was computed from.
+Read them with `planning_inputs(engine, import_id)` (coverage, canonical
+history, `evidence_generation`, `history_count`) and pass the generation and
+count back to `apply_plan`. In the same transaction that writes, and before
+any write, `apply_plan`:
+
+- locks the account row (PostgreSQL; SQLite already has a single writer), so
+  applies for one account are serialized;
+- claims the import with a compare-and-set on
+  `(id, outcome = pending, evidence_generation)`;
+- recounts the account's canonicals (in the import's currency, when it
+  declares one) and compares the count with `history_count`. Canonicals are
+  never updated or deleted, so the count identifies the history exactly;
+  linking a MATCH adds no canonical and does not change planner input.
+
+A mismatch raises `StalePlanError` and changes nothing; read the inputs
+again, plan again and apply the new plan. Example: a plan made under complete
+coverage gives MATCH; the same bytes are re-recorded with coverage revoked;
+the old plan is refused, and a new plan gives REVIEW.
+
+**Import outcome.**
+
+```text
+pending --apply_plan--> succeeded   (every row NEW or MATCH)
+pending --apply_plan--> partial     (at least one row REVIEW)
+pending --fail_import-> failed      (fixed ImportErrorCode)
+failed  --record_import--> pending  (same bytes, retried)
+```
+
+`apply_plan` stores every observation and the #40 `Decision` (outcome and
+reason) in one transaction: NEW rows get a new canonical, MATCH rows are
+linked to an existing canonical, REVIEW rows stay unlinked and keep their
+candidate IDs. Before writing, every MATCH target and every REVIEW candidate
+must exist, belong to the import's account and have the row's currency, and
+every row's currency must equal the import's currency when it declares one;
+otherwise `OutOfScopeError` is raised. The planner keys stable references by
+account and currency (#77), and `planning_inputs` also limits history to the
+import's currency when it declares one (#36: compare references only within
+one account and currency). An import without a declared currency (for example
+a multi-currency CSV) gets the whole account's history, and a reference reused
+across currencies plans as NEW in each currency. On any error nothing is written and the import stays `pending`. The database allows at most one observation per
+canonical transaction per import (`UNIQUE (import_id, canonical_id)`; rows in
+review hold NULL, which never conflicts), and a review row can never hold a
+link.
+
+`source_metadata` keeps only `statement_number`, `row_number`,
+`source_line`, `fitid_status` and `user_on`. Raw payee and memo text,
+account and institution identifiers, balances and file names from #36's
+`source` object are dropped. The `description_key` and `stable_ref` (FITID)
+needed for matching are stored, so treat the database as sensitive, as
+before.
+
+**Delivery state machine.** Delivery is separate from reconciliation:
+
+```text
+(none)    --begin_delivery-->  pending       (committed before any network call)
+failed    --begin_delivery-->  pending       (retry, attempts + 1)
+pending   --mark_delivered-->  succeeded     (terminal; remote_id required)
+pending   --mark_failed----->  failed        (fixed DeliveryErrorCode)
+pending   --mark_ambiguous-->  ambiguous     (the request may have reached Sure)
+ambiguous --mark_delivered-->  succeeded     (lookup by external_id found it)
+ambiguous --mark_failed----->  failed        (lookup showed it is absent)
+```
+
+Each transition is a compare-and-set on `(state, attempts)`. Any other
+transition, or a stale attempt number, raises `IllegalDeliveryTransition`.
+There is one delivery per canonical transaction, and its Sure account is
+fixed at the first attempt. Re-mapping a local account to another Sure
+account therefore cannot silently re-deliver its history. After a crash, a
+`pending` row (`deliveries_in_state(engine, "pending")`) means a request may
+have been sent. Recover by marking it `ambiguous` and resolving it with a
+lookup, never by posting again blindly.
+
+**Not yet wired.** The worker, dashboard and CLI do not use these tables, and
+live ingestion is unchanged. Still to come: worker integration (record
+imports, plan from `planning_inputs`, `apply_plan`), #7 delivery through
+Sure's `external_id`, a bootstrap pass for transactions that earlier releases
+already sent to Sure without an `external_id`, and review resolution for
+`partial` imports. Downgrading to `0002` drops the four tables and the
+provenance in them.
+
 ## Regression tests
 
-Run `python -m pytest -q tests/test_database_migrations.py`. Add
+Run `python -m pytest -q tests/test_database_migrations.py
+tests/test_provenance.py`. Add
 `SURE_SYNC_TEST_POSTGRES_URL` only when pointing at an empty, disposable test
 database; the test creates persistent test tables and rows there. Never set
 it to a deployed database. Delete the disposable database afterward.
