@@ -10,6 +10,8 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 # Mirrors requirements.txt (which remains the Docker install source).
+# core/migrations (env.py + versions/) ships as part of the core package and
+# is located relative to core/db.py, so no alembic.ini is needed at runtime.
 dependencies = [
     "ofxparse==0.21",
     "requests",
@@ -19,10 +21,12 @@ dependencies = [
     "sqlmodel",
     "jinja2",
     "watchdog",
+    "alembic>=1.13,<2",
 ]
 
 [project.optional-dependencies]
-postgres = ["psycopg[binary]"]
+# Mirrors requirements-postgres.txt.
+postgres = ["psycopg[binary]>=3.2,<4"]
 dev = ["pytest"]
 
 [project.scripts]

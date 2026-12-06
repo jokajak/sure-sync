@@ -1,11 +1,19 @@
 """``sure-sync`` local command-line interface.
 
 Configuration is read from the environment (``API_URL``, ``API_KEY``,
-``DATA_PATH``), optionally seeded from a ``--env-file``. When ``DATA_PATH`` is
-not set, a per-user platform data directory is used (see ``core.paths``).
+``DATA_PATH``, ``DATABASE_URL``), optionally seeded from a ``--env-file``.
 
-``core.config`` / ``core.db`` read the environment at import time, so every
-import of them happens lazily, *after* the environment has been prepared.
+Database selection follows ``core.db.database_url()``: ``DATABASE_URL`` wins;
+otherwise SQLite at ``DATA_PATH/sure-sync.db``. Unlike the containers (whose
+default ``DATA_PATH`` is ``/app/data``), the CLI defaults ``DATA_PATH`` to a
+per-user platform data directory (see ``core.paths``) when it is unset.
+
+``core.config`` reads the environment at import time, so imports from
+``core`` happen lazily, *after* the environment has been prepared.
+
+Nothing printed here may contain credentials: API and database URLs are
+reduced to host/port (or the SQLite path), and client errors are summarized
+rather than echoed, because ``requests`` errors embed full request URLs.
 """
 
 from __future__ import annotations
@@ -46,7 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--env-file",
         metavar="PATH",
-        help="load KEY=VALUE settings (API_URL, API_KEY, DATA_PATH) from this file; "
+        help="load KEY=VALUE settings (API_URL, API_KEY, DATA_PATH, DATABASE_URL) "
+        "from this file; "
         "variables already set in the environment take precedence",
     )
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
@@ -101,14 +110,70 @@ def build_parser() -> argparse.ArgumentParser:
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
+def _safe_host(url: str | None) -> str | None:
+    """``hostname[:port]`` of ``url`` -- never userinfo, path or query."""
+    if not url:
+        return None
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return "(invalid URL)"
+    if not host:
+        return "(invalid URL)"
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    return f"{host}:{port}" if port else host
+
+
+def _describe_request_error(exc: Exception, url: str | None) -> str:
+    """Summarize a client error without echoing URLs, params or bodies."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    detail = f"HTTP {status}" if status is not None else type(exc).__name__
+    host = _safe_host(url)
+    return f"{detail} from {host}" if host else detail
+
+
+def _database_url():
+    from core.db import database_url
+
+    try:
+        return database_url()
+    except ValueError as exc:
+        # core.db raises fixed messages that never include the URL itself.
+        raise CliError(str(exc)) from None
+
+
+def _describe_database(url) -> str:
+    """Credential-free description: the SQLite path, or driver://host[:port]/db."""
+    if url.get_backend_name() == "sqlite":
+        return url.database or ":memory:"
+    host = url.host or ""
+    if ":" in host:
+        host = f"[{host}]"
+    if url.port:
+        host = f"{host}:{url.port}"
+    return f"{url.drivername}://{host}/{url.database or ''}"
+
+
 def _init_db():
-    """Register models and make sure tables exist."""
-    import core.models.account  # noqa: F401  (registers table)
-    import core.models.account_sync  # noqa: F401
-    import core.models.transaction_db  # noqa: F401
+    """Apply pending Alembic migrations to the configured database."""
+    from sqlalchemy.exc import SQLAlchemyError
+
     from core.db import init_db
 
-    init_db()
+    url = _database_url()
+    try:
+        init_db()
+    except RuntimeError as exc:  # e.g. psycopg missing; fixed message
+        raise CliError(str(exc)) from None
+    except SQLAlchemyError as exc:
+        # Driver messages may echo connection parameters; keep it to the class.
+        raise CliError(
+            f"cannot open database {_describe_database(url)} ({type(exc).__name__})"
+        ) from None
 
 
 def _api_client():
@@ -127,7 +192,11 @@ def _fetch_sure_accounts() -> list[dict]:
     try:
         return list(client.get_accounts())
     except requests.RequestException as exc:
-        raise CliError(f"failed to fetch Sure accounts: {exc}") from exc
+        detail = _describe_request_error(exc, os.environ.get("API_URL"))
+        raise CliError(f"failed to fetch Sure accounts: {detail}") from None
+    except (AttributeError, TypeError, ValueError):
+        host = _safe_host(os.environ.get("API_URL"))
+        raise CliError(f"unexpected response from Sure at {host}") from None
 
 
 def _print_table(rows: list[dict], columns: list[tuple[str, str]]) -> None:
@@ -215,17 +284,19 @@ def cmd_accounts_sure(args) -> int:
 
 def cmd_status(args) -> int:
     _init_db()
-    from core.config import DATA_PATH
-    from core.db import DB_PATH
     from core.helpers.file import read_json
     from core.services.account_service import get_accounts
 
-    api_url = os.environ.get("API_URL")
-    stats = read_json(os.path.join(DATA_PATH, "stats.json")) or {}
+    # Read at call time (set by ensure_data_path_env), not core.config's
+    # import-time snapshot.
+    data_path = os.environ["DATA_PATH"]
+    db_url = _database_url()
+    stats = read_json(os.path.join(data_path, "stats.json")) or {}
     info = {
-        "data_path": DATA_PATH,
-        "db_path": DB_PATH,
-        "api_host": (urlparse(api_url).netloc or api_url) if api_url else None,
+        "data_path": data_path,
+        "database_backend": db_url.get_backend_name(),
+        "database": _describe_database(db_url),
+        "api_host": _safe_host(os.environ.get("API_URL")),
         "api_key_set": bool(os.environ.get("API_KEY")),
         "mappings": len(get_accounts()),
         "metrics": stats.get("metrics"),
@@ -235,7 +306,7 @@ def cmd_status(args) -> int:
         return EXIT_OK
 
     print(f"Data dir : {info['data_path']}")
-    print(f"Database : {info['db_path']}")
+    print(f"Database : {info['database_backend']} {info['database']}")
     print(f"API host : {info['api_host'] or '(API_URL not set)'}")
     print(f"API key  : {'set' if info['api_key_set'] else 'not set'}")
     print(f"Mappings : {info['mappings']}")

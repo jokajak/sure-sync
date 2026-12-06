@@ -7,7 +7,7 @@ from typing import Iterable
 
 from sqlmodel import Session, select
 
-from core.db import engine
+from core.db import get_engine
 from core.models.account import Account
 
 MASK_PREFIX = "•" * 4
@@ -30,7 +30,7 @@ def _mapping_query(bank_id: str | None, account_id: str):
 
 
 def find_mapping(bank_id: str | None, account_id: str) -> Account | None:
-    with Session(engine) as session:
+    with Session(get_engine()) as session:
         return session.exec(_mapping_query(bank_id, account_id)).first()
 
 
@@ -47,7 +47,7 @@ def upsert_mapping(
 
     Returns ``(account, created)``.
     """
-    with Session(engine) as session:
+    with Session(get_engine()) as session:
         account = session.exec(_mapping_query(bank_id, account_id)).first()
         created = account is None
         # Explicit tz-aware timestamps: sqlmodel>=0.0.50 rejects the naive

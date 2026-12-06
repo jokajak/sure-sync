@@ -1,25 +1,20 @@
 """Tests for the local ``sure-sync`` CLI.
 
-``core.db`` builds its engine from ``DATA_PATH`` at import time, so the
-environment is prepared here, before anything from ``core`` is imported.
+Each test gets its own ``DATA_PATH`` and no ``DATABASE_URL``; ``core.db``
+resolves the database from the environment at call time, so these tests do
+not depend on import order relative to other test modules.
 """
 
 import json
-import os
-import sys
-import tempfile
-from pathlib import Path
 
-_DATA_DIR = tempfile.mkdtemp(prefix="sure-sync-cli-test-")
-os.environ["DATA_PATH"] = _DATA_DIR
-os.environ.pop("API_URL", None)
-os.environ.pop("API_KEY", None)
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import pytest
+import requests
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.engine import make_url
 
-import pytest  # noqa: E402
-
-from core import paths  # noqa: E402
-from sure_sync_cli.main import main  # noqa: E402
+from core import paths
+from sure_sync_cli import main as cli
+from sure_sync_cli.main import main
 
 SURE_ACCOUNTS = [
     {"id": "sure-111", "name": "Everyday Checking"},
@@ -28,10 +23,13 @@ SURE_ACCOUNTS = [
 
 
 @pytest.fixture(autouse=True)
-def _env(monkeypatch):
-    monkeypatch.setenv("DATA_PATH", _DATA_DIR)
+def data_dir(monkeypatch, tmp_path):
+    path = tmp_path / "data"
+    monkeypatch.setenv("DATA_PATH", str(path))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv("API_URL", "https://sure.example.test/api/v1/")
     monkeypatch.setenv("API_KEY", "secret-key-value")
+    return path
 
 
 @pytest.fixture
@@ -148,13 +146,14 @@ def test_accounts_sure(capsys, fake_sure):
     assert json.loads(capsys.readouterr().out) == SURE_ACCOUNTS
 
 
-def test_status(capsys):
+def test_status(capsys, data_dir):
+    data_dir.mkdir()
     stats = {"metrics": {"processed": 3, "success": 2, "failed": 1}}
-    Path(_DATA_DIR, "stats.json").write_text(json.dumps(stats))
+    (data_dir / "stats.json").write_text(json.dumps(stats))
 
     assert main(["status"]) == 0
     out = capsys.readouterr().out
-    assert _DATA_DIR in out
+    assert str(data_dir) in out
     assert "sure-sync.db" in out
     assert "sure.example.test" in out
     assert "secret-key-value" not in out
@@ -164,8 +163,115 @@ def test_status(capsys):
     info = json.loads(capsys.readouterr().out)
     assert info["api_host"] == "sure.example.test"
     assert info["metrics"] == stats["metrics"]
+    assert info["database_backend"] == "sqlite"
+    assert info["database"] == str((data_dir / "sure-sync.db").resolve())
     assert isinstance(info["mappings"], int)
     assert "secret-key-value" not in json.dumps(info)
+
+
+def _tables(db_file):
+    engine = create_engine(f"sqlite:///{db_file}")
+    try:
+        return set(inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+
+
+def test_default_sqlite_is_migrated(capsys, data_dir):
+    assert _map("--no-verify") == 0
+    tables = _tables(data_dir / "sure-sync.db")
+    assert {"alembic_version", "account"} <= tables
+
+
+def test_database_url_wins_over_data_path(capsys, data_dir, tmp_path, monkeypatch):
+    db_file = tmp_path / "elsewhere" / "explicit.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file}")
+    assert _map("--no-verify") == 0
+    capsys.readouterr()
+    assert main(["status", "--json"]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["database"] == str(db_file)
+    assert info["mappings"] == 1
+    assert "alembic_version" in _tables(db_file)
+    assert not (data_dir / "sure-sync.db").exists()
+
+
+def test_status_redacts_api_url_credentials(capsys, monkeypatch):
+    monkeypatch.setenv(
+        "API_URL", "https://alice:hunter2@sure.example.test:8443/api/v1/?token=t0p"
+    )
+    assert main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "sure.example.test:8443" in out
+    for secret in ("alice", "hunter2", "t0p", "/api/v1"):
+        assert secret not in out
+
+
+def test_invalid_database_url_is_not_echoed(capsys, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "mysql://bob:pa55word@db.example.test/x")
+    assert main(["status"]) == 1
+    err = capsys.readouterr().err
+    assert "DATABASE_URL must specify" in err
+    assert "pa55word" not in err and "bob" not in err
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("sqlite:////tmp/x/sure-sync.db", "/tmp/x/sure-sync.db"),
+        (
+            "postgresql+psycopg://u:s3cret@db.example.test:5433/sure?sslmode=require",
+            "postgresql+psycopg://db.example.test:5433/sure",
+        ),
+        ("postgresql+psycopg://u:s3cret@db.example.test/sure", "postgresql+psycopg://db.example.test/sure"),
+    ],
+)
+def test_describe_database_hides_credentials(raw, expected):
+    assert cli._describe_database(make_url(raw)) == expected
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("https://u:p@h.example.test/api?k=v", "h.example.test"),
+        ("http://h.example.test:8080/", "h.example.test:8080"),
+        ("http://[::1]:3000/api", "[::1]:3000"),
+        ("http://h.example.test:notaport/", "(invalid URL)"),
+        ("not a url", "(invalid URL)"),
+        (None, None),
+    ],
+)
+def test_safe_host(url, expected):
+    assert cli._safe_host(url) == expected
+
+
+def test_request_errors_are_redacted(capsys, monkeypatch):
+    from core.clients.api_client import ApiClient
+
+    monkeypatch.setenv("API_URL", "https://user:pw@sure.example.test/api/v1/")
+    leaky = "https://user:pw@sure.example.test/api/v1/accounts?api_key=leak123"
+
+    def http_error(self, params=None):
+        response = requests.Response()
+        response.status_code = 401
+        response.url = leaky
+        raise requests.HTTPError(f"401 Client Error: Unauthorized for url: {leaky}", response=response)
+
+    monkeypatch.setattr(ApiClient, "get_accounts", http_error)
+    assert main(["accounts", "sure"]) == 1
+    err = capsys.readouterr().err
+    assert "HTTP 401 from sure.example.test" in err
+    for secret in ("leak123", "pw", "user", "api_key"):
+        assert secret not in err
+
+    def conn_error(self, params=None):
+        raise requests.ConnectionError(f"Max retries exceeded with url: {leaky}")
+
+    monkeypatch.setattr(ApiClient, "get_accounts", conn_error)
+    assert _map(account_id="77778888") == 1
+    err = capsys.readouterr().err
+    assert "ConnectionError from sure.example.test" in err
+    assert "leak123" not in err and "pw" not in err
 
 
 @pytest.mark.parametrize(
