@@ -71,18 +71,37 @@ function closeModal() {
     document.getElementById("modal").style.display = "none";
 }
 
-async function deleteAccount(id) {
-    if (!confirm("Are you sure you want to delete this account?")) return;
+// Delete confirmation modal (#78). The row is only removed after the server
+// confirms the delete, never when the user cancels or the request fails.
+let pendingDelete = null;
 
-    const response = await fetch(`/api/accounts/${id}`, {
+function openDeleteModal(id, btn) {
+    pendingDelete = { id, btn };
+    document.getElementById("deleteModal").style.display = "flex";
+}
+
+function closeDeleteModal() {
+    pendingDelete = null;
+    document.getElementById("deleteModal").style.display = "none";
+}
+
+async function confirmDelete() {
+    if (!pendingDelete) return;
+    const { id, btn } = pendingDelete;
+    closeDeleteModal();
+    if (await deleteAccount(id)) deleteRow(btn);
+}
+
+async function deleteAccount(id) {
+    const response = await fetch(`/api/accounts/${encodeURIComponent(id)}`, {
         method: 'DELETE'
     });
 
-    if (response.ok) {
-        location.reload(); // Refresh the page to remove the row
-    } else {
+    if (!response.ok) {
         alert("Failed to delete account.");
+        return false;
     }
+    return true;
 }
 
 // Delete with animation
@@ -101,6 +120,13 @@ var modal = document.getElementById("modal");
 if(modal) {
     modal.addEventListener("click", function(e) {
         if (e.target === this) closeModal();
+    });
+}
+
+var deleteModal = document.getElementById("deleteModal");
+if (deleteModal) {
+    deleteModal.addEventListener("click", function(e) {
+        if (e.target === this) closeDeleteModal();
     });
 }
 
