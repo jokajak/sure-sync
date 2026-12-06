@@ -8,7 +8,6 @@ from pathlib import Path
 
 from core.csv_profiles import CsvImportError, load_csv_profile, parse_csv
 
-
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES = ROOT / "docs/csv-profiles"
 FIXTURES = ROOT / "tests/fixtures/csv_profiles"
@@ -40,12 +39,18 @@ class CsvProfilesTests(unittest.TestCase):
         self.assertEqual(str(rows[3].amount), "0.00")
         self.assertTrue(all(row.currency == "USD" for row in rows))
         self.assertTrue(all(row.source_name == "signed.csv" for row in rows))
-        self.assertTrue(all((row.profile_name, row.profile_version) == ("synthetic-signed", 1)
-                            for row in rows))
+        self.assertTrue(
+            all(
+                (row.profile_name, row.profile_version) == ("synthetic-signed", 1)
+                for row in rows
+            )
+        )
 
     def test_autodetect_split_uses_delimiter_preamble_currency_and_decimal_comma(self):
         rows = parse_csv(FIXTURES / "split.csv", [self.signed, self.split])
-        self.assertEqual([str(row.amount) for row in rows], ["-8.500", "8.500", "0.000"])
+        self.assertEqual(
+            [str(row.amount) for row in rows], ["-8.500", "8.500", "0.000"]
+        )
         self.assertEqual([row.currency for row in rows], ["EUR"] * 3)
         self.assertEqual([row.source_line for row in rows], [3, 4, 5])
 
@@ -54,7 +59,9 @@ class CsvProfilesTests(unittest.TestCase):
         path = FIXTURES / "signed.csv"
         with self.assertRaisesRegex(CsvImportError, "Multiple CSV profiles"):
             parse_csv(path, [self.signed, similarly_mapped])
-        selected = parse_csv(path, [self.signed, similarly_mapped], profile_name="overlap")
+        selected = parse_csv(
+            path, [self.signed, similarly_mapped], profile_name="overlap"
+        )
         self.assertTrue(all(row.profile_version == 2 for row in selected))
         with self.assertRaisesRegex(CsvImportError, "No CSV profile matches"):
             parse_csv(path, [self.split])
@@ -67,10 +74,13 @@ class CsvProfilesTests(unittest.TestCase):
 
     def test_bom_case_insensitive_exact_headers_and_big_amount(self):
         value = "98765432101234567890123456789.120000"
-        self.path.write_bytes(codecs.BOM_UTF8 + (
-            "reference, AMOUNT ,memo,POSTING DATE,ignored\r\n"
-            f'00014,{value}," coffee ",12/01/2026,unused\r\n'
-        ).encode("utf-8"))
+        self.path.write_bytes(
+            codecs.BOM_UTF8
+            + (
+                "reference, AMOUNT ,memo,POSTING DATE,ignored\r\n"
+                f'00014,{value}," coffee ",12/01/2026,unused\r\n'
+            ).encode("utf-8")
+        )
         with localcontext() as ctx:
             ctx.prec = 3
             row = parse_csv(self.path, [replace(self.signed, invert_amount=True)])[0]
@@ -91,7 +101,9 @@ class CsvProfilesTests(unittest.TestCase):
         ]
         for bad_row, reason in cases:
             with self.subTest(reason=reason):
-                with self.assertRaisesRegex(CsvImportError, f"Line 3: .*{reason}") as failure:
+                with self.assertRaisesRegex(
+                    CsvImportError, f"Line 3: .*{reason}"
+                ) as failure:
                     parse_csv(self.write(header + good_row + bad_row), [self.signed])
                 self.assertNotIn("Private memo", str(failure.exception))
                 self.assertNotIn("private-amount", str(failure.exception))
@@ -107,12 +119,18 @@ class CsvProfilesTests(unittest.TestCase):
         ]:
             with self.subTest(reason=reason):
                 with self.assertRaisesRegex(CsvImportError, f"Line 3: .*{reason}"):
-                    parse_csv(self.write(header + f"2026-12-01;Memo;{amounts}\n"), [self.split])
+                    parse_csv(
+                        self.write(header + f"2026-12-01;Memo;{amounts}\n"),
+                        [self.split],
+                    )
 
     def test_duplicate_headers_and_invalid_utf8_fail(self):
         with self.assertRaisesRegex(CsvImportError, "duplicate header"):
-            parse_csv(self.write("Posting Date,Memo,Amount,Reference,memo\n"), [self.signed],
-                      profile_name=self.signed.name)
+            parse_csv(
+                self.write("Posting Date,Memo,Amount,Reference,memo\n"),
+                [self.signed],
+                profile_name=self.signed.name,
+            )
         self.path.write_bytes(b"\xff")
         with self.assertRaisesRegex(CsvImportError, "UTF-8 CSV"):
             parse_csv(self.path, [self.signed])
