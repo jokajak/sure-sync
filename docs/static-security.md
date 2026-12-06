@@ -1,7 +1,7 @@
 # Static security checks
 
 Use Python 3.12 in a virtual environment outside the repo and install
-`requirements-security.txt`. Run `bash scripts/security-check.sh` for
+the `security` dependency group in `pyproject.toml`. Run `bash scripts/security-check.sh` for
 the entire repository, or pass a base commit to scope the workflow audit
 to changes since that commit. The scanners analyze source without importing
 the application, contacting Sure, or requiring deployment credentials.

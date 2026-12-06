@@ -32,9 +32,7 @@
     "enabled": false
   },
   "pep621": {
-    "lockFileMaintenance": {
-      "enabled": false
-    }
+    "enabled": false
   },
   "lockFileMaintenance": {
     "enabled": true,
@@ -54,13 +52,16 @@
       "semanticCommitScope": "deps"
     },
     {
-      "description": "Runtime Python dependencies ship in the images: deps(python). pyproject.toml (pep621) mirrors requirements.txt; matching branch names put both into one PR",
+      "description": "Runtime and optional PostgreSQL dependencies ship in images: deps(python)",
       "matchManagers": [
-        "pip-compile",
-        "pep621"
+        "pip-compile"
       ],
       "semanticCommitType": "deps",
-      "semanticCommitScope": "python"
+      "semanticCommitScope": "python",
+      "matchDepTypes": [
+        "project.dependencies",
+        "project.optional-dependencies"
+      ]
     },
     {
       "description": "The Dockerfile base image ships in the images: deps(docker)",
@@ -73,24 +74,30 @@
     {
       "description": "Group minor and patch updates per ecosystem; majors stay separate",
       "matchManagers": [
-        "pip-compile",
-        "pep621"
+        "pip-compile"
       ],
       "matchUpdateTypes": [
         "minor",
         "patch"
       ],
-      "groupName": "runtime Python dependencies non-major"
+      "groupName": "runtime Python dependencies non-major",
+      "matchDepTypes": [
+        "project.dependencies",
+        "project.optional-dependencies"
+      ]
     },
     {
       "matchManagers": [
-        "pip_requirements"
+        "pip-compile"
       ],
       "matchUpdateTypes": [
         "minor",
         "patch"
       ],
-      "groupName": "Python dev tools non-major"
+      "groupName": "Python dev tools non-major",
+      "matchDepTypes": [
+        "dependency-groups"
+      ]
     },
     {
       "matchManagers": [
@@ -148,17 +155,6 @@
         "/^ghcr\\.io/[^/]+/sure-sync/"
       ],
       "pinDigests": false
-    },
-    {
-      "description": "Lock inputs are updated by the pip-compile manager together with their locks",
-      "matchManagers": [
-        "pip_requirements"
-      ],
-      "matchFileNames": [
-        "requirements.txt",
-        "requirements-postgres.txt"
-      ],
-      "enabled": false
     }
   ]
 }

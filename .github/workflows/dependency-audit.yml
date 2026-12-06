@@ -3,8 +3,7 @@ name: Dependency and container audit
 on:
   pull_request:
     paths:
-      - requirements.txt
-      - requirements-postgres.txt
+      - pyproject.toml
       - requirements.lock
       - requirements-postgres.lock
       - Dockerfile
@@ -38,8 +37,9 @@ jobs:
         run: |
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
-          python3 -m venv "$work/venv"
-          "$work/venv/bin/python" -m pip install --disable-pip-version-check 'pip-audit==2.10.1'
+          # Reuse the runner’s group-capable pip; keep the audit tools isolated.
+          python -m venv --without-pip "$work/venv"
+          python -m pip --python "$work/venv" install --disable-pip-version-check --group audit
           # Audit the hash-pinned lock that this image variant installs.
           case "$AUDIT_VARIANT" in
             default) lock=requirements.lock ;;
