@@ -1,8 +1,9 @@
+import os
 from typing import Optional
 
 from fastapi import APIRouter
 
-from core.config import DATA_PATH
+from core import config
 from core.models.account import Account
 from core.models.stats import AppStats
 from core.services.account_service import (
@@ -20,7 +21,8 @@ router = APIRouter(prefix="/api")
 
 @router.get("/stats")
 async def stats():
-    return AppStats.load(DATA_PATH + "/stats.json")
+    # Resolve at request time so the path always follows core.config.
+    return AppStats.load(os.path.join(config.DATA_PATH, "stats.json"))
 
 
 @router.post("/accounts")

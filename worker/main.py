@@ -16,9 +16,14 @@ from core.config import (
     PROCESSED_DIR,
 )
 from core.db import init_db
+from core.helpers.file import apply_umask
 from core.helpers.logger import log
 from core.models.stats import AppStats
 from core.services.account_service import get_accounts
+from core.services.mapping_validation import validate_mappings
+
+# Restrict permissions of files we create (stats.json, sqlite db, archives)
+apply_umask()
 
 # Api validations
 if not API_URL:
@@ -58,18 +63,7 @@ log(f"Found {len(account_mappings)} account mappings")
 # Validate mappings
 log("Validating account mappings against Sure accounts")
 
-valid_mappings = {}
-invalid_mappings = []
-
-for mapping in account_mappings:
-    key = f"{mapping.bank_id}:{mapping.account_id}"
-
-    if mapping.sure_account_id in sure_account_ids:
-        valid_mappings[key] = mapping
-
-    else:
-        log("Skipping a mapping whose Sure account no longer exists")
-        invalid_mappings.append(key)
+valid_mappings, invalid_mappings = validate_mappings(account_mappings, sure_account_ids)
 
 log(f"{len(valid_mappings)} valid account mappings will be used")
 
