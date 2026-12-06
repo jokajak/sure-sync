@@ -137,6 +137,28 @@ The service will automatically process any OFX files in the **consume/** folder.
 <img width="651" height="111" alt="image" src="https://github.com/user-attachments/assets/a78d7eaf-35c0-426f-bdb7-4bbbb2f84db5" />
 <img width="614" height="48" alt="image" src="https://github.com/user-attachments/assets/80d7c0bb-4dc3-4bf3-91b6-d8578ac891ae" />
 
+## Local CLI
+Sure Sync can also be installed as a local command-line tool (Python 3.11+), without Docker:
+
+```bash
+uv tool install git+https://github.com/jokajak/sure-sync
+# or, from a checkout
+pipx install .
+```
+
+Configuration comes from environment variables (`API_URL`, `API_KEY`, `DATA_PATH`, `DATABASE_URL`) or a `.env`-style file passed with `--env-file`. The database is chosen as in [docs/database.md](docs/database.md): `DATABASE_URL` wins; otherwise SQLite at `DATA_PATH/sure-sync.db`. When `DATA_PATH` is not set, the CLI stores its database and stats in a per-user directory: `$XDG_DATA_HOME/sure-sync` (default `~/.local/share/sure-sync`) on Linux, `~/Library/Application Support/sure-sync` on macOS. Containers keep using `/app/data`. Migrations are applied automatically on each command that touches the database. For PostgreSQL install the `postgres` extra (`sure-sync[postgres]`).
+
+```bash
+sure-sync --env-file ~/.config/sure-sync/.env status
+sure-sync accounts sure                     # list Sure account ids
+sure-sync accounts map --bank-id 021000021 --account-id 123456789 \
+  --sure-account-id <sure-id> --bank-name "My Bank" --account-name "Checking"
+sure-sync accounts list                     # account numbers shown as ••••6789
+sure-sync accounts list --json
+```
+
+`import`, `sync` and `review` are reserved for upcoming work and currently exit with an error.
+
 ### Contributing
 - Fork the repo, make changes, and submit a pull request.
 - Report bugs or feature requests via GitHub issues.
