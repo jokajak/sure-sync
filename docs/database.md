@@ -283,3 +283,32 @@ authoritative records from disposable dashboard logs. Pagination bounds
 rows returned, not database size or scan cost; consider measuring a
 timestamp-plus-ID index (including SQLite legacy timestamp normalization)
 after the provenance migration lands.
+
+### Shared local reconciliation entry point
+
+`core.services.local_reconciliation.reconcile_local_import(engine, evidence,
+observations)` records, plans and persists one already-normalized statement.
+A caller must verify the mapped local account, the original byte digest, and
+the normalization profile/version. Only assert complete coverage when the
+export is verified complete for its declared currency and interval. Dates
+alone never enable content-based occurrence matching. An import without a
+declared currency can contain multiple currencies, but cannot assert complete
+coverage through this entry point.
+
+Results distinguish local success/partial review from an exact completed
+replay and report each row's outcome, reason, link or unlinked candidates.
+`created_canonical_ids` contains only IDs created by the invocation. The
+planner's unconfirmed IDs are returned on a fresh plan; replay does not run
+the planner and reports those IDs as unavailable (`None`). Unconfirmed IDs
+never imply deletion. Replay requires matching import evidence and ordered
+normalized rows; a conflicting interpretation is rejected, not rewritten.
+The import identity remains account-scoped, so the caller must independently
+verify a different account mapping and never treat digest equality alone as
+permission to remap an import.
+
+If evidence or canonical history changes while planning, this service
+propagates the conflict and writes no observations from the stale plan.
+A newly registered import may remain pending. The caller should reverify
+inputs before retrying. This is local only: it neither calls Sure nor records
+delivery intent; neither a success nor an exact replay proves remote delivery.
+The CLI, worker, parsing, and delivery integration are separate.
