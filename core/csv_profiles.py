@@ -154,7 +154,7 @@ def _reader(f: TextIO, profile: CsvProfile):
     return csv.reader(f, delimiter=profile.delimiter, strict=True)
 
 
-def _header(reader, profile: CsvProfile) -> dict[str, int]:
+def _header(reader, profile: CsvProfile, *, exact: bool = False) -> dict[str, int]:
     line = profile.skip_lines + 1
     try:
         keys = list(map(_header_key, next(reader, [])))
@@ -162,10 +162,14 @@ def _header(reader, profile: CsvProfile) -> dict[str, int]:
         raise CsvImportError(f"Line {line}: malformed header.") from None
     if not keys or not all(keys) or len(keys) != len(set(keys)):
         raise CsvImportError(f"Line {line}: missing, blank, or duplicate header.")
-    if not set(map(_header_key, profile.columns)).issubset(keys):
+    mapped = set(map(_header_key, profile.columns))
+    actual = set(keys)
+    if not mapped.issubset(actual):
         raise CsvImportError(
             f"Line {line}: header does not contain all mapped columns."
         )
+    if exact and mapped != actual:
+        raise CsvImportError(f"Line {line}: header contains unmapped columns.")
     return {key: i for i, key in enumerate(keys)}
 
 
@@ -258,13 +262,13 @@ def parse_csv(
                 for candidate in by_name.values():
                     f.seek(0)
                     try:
-                        _header(_reader(f, candidate), candidate)
+                        _header(_reader(f, candidate), candidate, exact=True)
                     except CsvImportError:
                         continue
                     matching.append(candidate)
                 if len(matching) != 1:
                     raise CsvImportError(
-                        "No CSV profile matches the header."
+                        "No CSV profile matches the header exactly; verify the source and select the intended profile explicitly."
                         if not matching
                         else "Multiple CSV profiles match the header; select one explicitly."
                     )

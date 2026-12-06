@@ -77,8 +77,8 @@ class CsvProfilesTests(unittest.TestCase):
         self.path.write_bytes(
             codecs.BOM_UTF8
             + (
-                "reference, AMOUNT ,memo,POSTING DATE,ignored\r\n"
-                f'00014,{value}," coffee ",12/01/2026,unused\r\n'
+                "reference, AMOUNT ,memo,POSTING DATE\r\n"
+                f'00014,{value}," coffee ",12/01/2026\r\n'
             ).encode("utf-8")
         )
         with localcontext() as ctx:
@@ -87,6 +87,21 @@ class CsvProfilesTests(unittest.TestCase):
         self.assertEqual(str(row.amount), "-" + value)
         self.assertEqual(row.reference, "00014")
         self.assertEqual(row.description, " coffee ")
+
+    def test_autodetect_rejects_header_superset_even_with_one_profile(self):
+        path = self.write(
+            "Card,Posting Date,Memo,Amount,Reference,Type\n"
+            "TEST,12/01/2026,Coffee,5.00,,PURCHASE\n"
+            "TEST,12/02/2026,Payment,-500.00,,PAYMENT\n"
+        )
+        with self.assertRaisesRegex(CsvImportError, "No CSV profile matches"):
+            parse_csv(path, [self.signed])
+
+        # An explicit selection can use a bank profile with ignored columns,
+        # but only the caller can verify which sign convention the bank uses.
+        card = replace(self.signed, name="synthetic-card", invert_amount=True)
+        rows = parse_csv(path, [self.signed, card], profile_name=card.name)
+        self.assertEqual([str(row.amount) for row in rows], ["-5.00", "500.00"])
 
     def test_bad_row_fails_without_echoing_sensitive_data(self):
         header = "Posting Date,Memo,Amount,Reference\n"
