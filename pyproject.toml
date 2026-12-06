@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,7 @@ name = "sure-sync"
 version = "0.1.0"
 description = "Sync bank OFX exports into Sure finance, locally."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.11"
 # Mirrors requirements.txt (which remains the Docker install source).
 # core/migrations (env.py + versions/) ships as part of the core package and
