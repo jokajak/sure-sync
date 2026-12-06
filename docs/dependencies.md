@@ -23,6 +23,11 @@ python -m pip install -r requirements-test.txt   # pytest/httpx, for tests
 Hash-checking applies to the whole pip invocation, so install unhashed tools
 such as `requirements-test.txt` in a separate command.
 
+`pyproject.toml` declares the same dependencies for package installs (`pip
+install .`, the `sure-sync` CLI): mirror any change to the inputs there.
+`tests/test_dependency_inputs.py` fails if they drift or if a lock header no
+longer matches the commands below.
+
 After changing an input, regenerate both locks with [uv](https://docs.astral.sh/uv/)
 and commit them with the input change:
 
@@ -46,7 +51,8 @@ everything. When the base image's Python minor version changes, update
 repository-owner action). On a weekly schedule (before 06:00 UTC on Monday) it
 opens PRs for:
 
-- the Python locks and their inputs (`pip-compile` manager), plus a weekly lock
+- the Python locks and their inputs (`pip-compile` manager) together with the
+  matching `pyproject.toml` entries (`pep621` manager; same branch, one PR), plus a weekly lock
   file maintenance PR that refreshes transitive dependencies;
 - pinned dev tools in `requirements-lint.txt`, `requirements-security.txt` and
   `requirements-test.txt`;

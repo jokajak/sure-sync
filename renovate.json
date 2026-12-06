@@ -25,6 +25,14 @@
   "docker-compose": {
     "enabled": true
   },
+  "poetry": {
+    "enabled": false
+  },
+  "pep621": {
+    "lockFileMaintenance": {
+      "enabled": false
+    }
+  },
   "lockFileMaintenance": {
     "enabled": true,
     "schedule": [
@@ -44,9 +52,10 @@
       "semanticCommitScope": "deps"
     },
     {
-      "description": "Runtime Python dependencies ship in the images: deps(python)",
+      "description": "Runtime Python dependencies ship in the images: deps(python). pyproject.toml (pep621) mirrors requirements.txt; matching branch names put both into one PR",
       "matchManagers": [
-        "pip-compile"
+        "pip-compile",
+        "pep621"
       ],
       "semanticCommitType": "deps",
       "semanticCommitScope": "python"
@@ -62,7 +71,8 @@
     {
       "description": "Group minor and patch updates per ecosystem; majors stay separate",
       "matchManagers": [
-        "pip-compile"
+        "pip-compile",
+        "pep621"
       ],
       "matchUpdateTypes": [
         "minor",
