@@ -19,7 +19,12 @@ from sqlmodel import Session, select  # noqa: E402
 
 from core.clients.base_client import BaseClient  # noqa: E402
 from core.clients.transactions_client import TransactionsClient  # noqa: E402
-from core.models.creation_result import CreationResult  # noqa: E402
+from core.models.creation_result import (  # noqa: E402
+    CREATED,
+    DUPLICATE,
+    REVIEW_NEEDED,
+    CreationResult,
+)
 from core.models.transaction import Transaction  # noqa: E402
 from core.money import (  # noqa: E402
     EXACT,
@@ -399,6 +404,68 @@ def test_exists_handles_missing_currency():
     assert client.exists(Transaction("acc-1", "2024-01-02", Decimal("1"), "X",
                                      currency="USD")) is False
     assert client.exists(Transaction("acc-1", "2024-01-02", Decimal("1"), "X")) is True
+
+
+class SureFilteringBase(FakeBase):
+    """Applies Sure's strict type and signed amount filters to ``existing``."""
+
+    def get(self, path, params=None):
+        self.gets.append((path, dict(params or {})))
+        rows = []
+        for row in self.existing:
+            entry = Decimal(row["amount_decimal"])
+            if "type" in params and (entry < 0) != (params["type"] == "income"):
+                continue
+            if entry != Decimal(params["min_amount"]):
+                continue
+            rows.append(row)
+        return {"transactions": rows}
+
+
+def _deposit():
+    return Transaction("acc-1", "2024-01-02", Decimal("100.10"), "Salary",
+                       currency="USD", nature="income")
+
+
+def test_create_flags_legacy_opposite_sign_row_for_review_without_posting():
+    # Pre-#3 releases posted this DEP as an expense (positive entry amount).
+    base = SureFilteringBase([{"name": "Salary", "currency": "USD",
+                               "amount_decimal": "100.1000"}])
+    client = TransactionsClient(base)
+
+    result = client.create(_deposit())
+
+    assert result.status == REVIEW_NEEDED and result.needs_review
+    assert not result.is_successful and not result.is_duplicate
+    assert result.message == "review needed: legacy opposite-sign candidate"
+    assert base.posts == []
+    assert [(p["type"], p["min_amount"]) for _path, p in base.gets] == [
+        ("income", "-100.10"),
+        ("expense", "100.10"),
+    ]
+
+
+def test_create_same_sign_duplicate_does_not_look_for_legacy_rows():
+    base = SureFilteringBase([
+        {"name": "Salary", "currency": "USD", "amount_decimal": "-100.10"},
+        {"name": "Salary", "currency": "USD", "amount_decimal": "100.10"},
+    ])
+    result = TransactionsClient(base).create(_deposit())
+    assert (result.is_duplicate, result.status) == (True, DUPLICATE)
+    assert len(base.gets) == 1 and base.posts == []
+
+
+def test_create_posts_when_no_candidate_in_either_direction():
+    base = SureFilteringBase([{"name": "Other", "currency": "USD",
+                               "amount_decimal": "100.10"}])
+    result = TransactionsClient(base).create(_deposit())
+    assert (result.is_successful, result.status) == (True, CREATED)
+    assert len(base.gets) == 2 and len(base.posts) == 1
+
+
+def test_creation_result_status_is_optional():
+    result = CreationResult(is_successful=True, is_duplicate=False)
+    assert result.status is None and not result.needs_review
 
 
 # --------------------------------------------------------------- database

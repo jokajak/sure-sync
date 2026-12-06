@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import runpy
+import sqlite3
 import time
+from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -47,16 +49,33 @@ class StubSure:
         elif request.method == "GET" and url.path == "/api/v1/transactions":
             query = parse_qs(url.query)
             self.lookups.append(query)
-            transactions = self.delivered
+            transactions = [self.as_sure_entry(item) for item in self.delivered]
             if "search" in query:
                 transactions = [
                     item for item in transactions if item["name"] in query["search"]
                 ]
-            result = {
-                "transactions": [
-                    {**item, "amount": str(item["amount"])} for item in transactions
+            # Sure's own filters: type is strict on the entry sign, and the
+            # amount bounds compare against the signed entry amount.
+            if "type" in query:
+                wanted = query["type"][0]
+                transactions = [
+                    item
+                    for item in transactions
+                    if (Decimal(item["amount_decimal"]) < 0) == (wanted == "income")
+                    and not Decimal(item["amount_decimal"]).is_zero()
                 ]
-            }
+            for bound, keep in (
+                ("min_amount", lambda value, limit: value >= limit),
+                ("max_amount", lambda value, limit: value <= limit),
+            ):
+                if bound in query:
+                    limit = Decimal(query[bound][0])
+                    transactions = [
+                        item
+                        for item in transactions
+                        if keep(Decimal(item["amount_decimal"]), limit)
+                    ]
+            result = {"transactions": transactions}
         elif request.method == "POST" and url.path == "/api/v1/transactions":
             payload = json.loads(request.body)
             assert set(payload) == {"transaction"}
@@ -69,14 +88,39 @@ class StubSure:
         response._content = json.dumps(result).encode()
         return response
 
+    @staticmethod
+    def as_sure_entry(item):
+        """Render a stored create payload the way Sure's API returns it.
+
+        Sure signs the entry from ``nature`` (income negative, expense
+        positive) and exposes the exact value as ``amount_decimal``.
+        """
+        magnitude = Decimal(str(item["amount"])).copy_abs()
+        entry = magnitude.copy_negate() if item["nature"] == "income" else magnitude
+        return {
+            **item,
+            "amount": str(item["amount"]),
+            "amount_decimal": format(entry, "f"),
+            "classification": item["nature"],
+        }
+
 
 @pytest.fixture
-def ingest(monkeypatch, tmp_path):
+def ingest(request, monkeypatch, tmp_path):
     consume = tmp_path / "incoming"
     consume.mkdir()
     data = tmp_path / "data"
     database_path = data / "sure-sync.db"
     database_url = f"sqlite:///{database_path}"
+    if getattr(request, "param", None) == "legacy-database":
+        # A pre-Alembic SQLite database with a REAL amount column; startup
+        # must migrate it before the worker writes exact text amounts.
+        data.mkdir()
+        fixture = ROOT / "tests" / "fixtures" / "database_legacy.sql"
+        legacy = sqlite3.connect(database_path)
+        with legacy:
+            legacy.executescript(fixture.read_text(encoding="utf-8"))
+        legacy.close()
     monkeypatch.setenv("DATABASE_URL", database_url)
     settings = {
         "API_KEY": API_KEY,
@@ -272,3 +316,82 @@ def test_two_identical_purchases_with_distinct_fitids_are_delivered(ingest):
         raise IdenticalPurchaseDropped("Sure received only one of the two purchases")
     assert len(sure.delivered) == 2
     assert not any(tx["is_duplicate"] for tx in rows)
+
+
+@pytest.mark.parametrize("ingest", ["legacy-database"], indirect=True)
+def test_worker_on_migrated_legacy_database_stores_exact_amounts(ingest):
+    consume, data, sure, client = ingest
+    # The legacy fixture already holds one (stale) mapping, id 5.
+    assert client.post("/api/accounts", json=MAPPING).json()["success"]
+    (mapping_id,) = [
+        item["id"]
+        for item in client.get("/api/accounts").json()
+        if item["sure_account_id"] == REMOTE_ACCOUNT
+    ]
+    statement(
+        consume / "statement.ofx",
+        ("purchase-1", 5, "DEBIT", "-1234567.89", "Example Cafe"),
+        ("pay-1", 6, "CREDIT", "0.10", "Example Pay"),
+    )
+
+    start_worker()
+
+    assert metrics(data) == {"processed": 1, "success": 1, "failed": 0}
+    # The delivered JSON carries exact fixed-point strings, never floats.
+    assert [(tx["amount"], tx["nature"]) for tx in sure.delivered] == [
+        ("1234567.89", "expense"),
+        ("0.10", "income"),
+    ]
+    rows = client.get("/api/transactions").json()
+    # The legacy REAL row (12.34) was migrated to text; new rows keep the
+    # exact OFX text, trailing zero included.
+    assert [(tx["account_id"], tx["amount"]) for tx in rows] == [
+        (5, "12.34"),
+        (mapping_id, "1234567.89"),
+        (mapping_id, "0.10"),
+    ]
+
+
+def test_reimport_after_legacy_wrong_sign_post_needs_review(ingest):
+    consume, data, sure, client = ingest
+    mapping_id = map_account(client)
+    # What releases before #3 sent for a DEP of +25.67: the direction came
+    # from TRNTYPE ("dep" is not "credit"), so Sure stored it as an expense.
+    sure.delivered.append(
+        {
+            "account_id": REMOTE_ACCOUNT,
+            "date": "2026-01-06",
+            "amount": 25.67,
+            "name": "Example Pay",
+            "description": "Example Pay",
+            "nature": "expense",
+            "currency": "USD",
+        }
+    )
+    statement(
+        consume / "statement.ofx",
+        ("purchase-1", 5, "DEBIT", "-12.34", "Example Cafe"),
+        ("pay-1", 6, "DEP", "25.67", "Example Pay"),
+    )
+
+    start_worker()
+
+    # Only the purchase is posted; the old row is neither duplicated with
+    # the corrected sign nor modified.
+    assert len(sure.delivered) == 2
+    assert (sure.delivered[0]["amount"], sure.delivered[0]["nature"]) == (
+        25.67,
+        "expense",
+    )
+    assert (sure.delivered[1]["amount"], sure.delivered[1]["nature"]) == (
+        "12.34",
+        "expense",
+    )
+    assert metrics(data) == {"processed": 1, "success": 1, "failed": 0}
+    rows = {tx["description"]: tx for tx in client.get("/api/transactions").json()}
+    assert rows["Example Cafe"]["is_successful"]
+    review = rows["Example Pay"]
+    assert review["account_id"] == mapping_id
+    assert (review["amount"], review["nature"]) == ("25.67", "income")
+    assert not review["is_successful"] and not review["is_duplicate"]
+    assert review["message"] == "review needed: legacy opposite-sign candidate"

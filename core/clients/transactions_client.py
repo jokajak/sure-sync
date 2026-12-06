@@ -1,7 +1,16 @@
 from core.helpers.logger import log
 from core.models.transaction import Transaction
-from core.models.creation_result import CreationResult
+from core.models.creation_result import (
+    CREATED,
+    DUPLICATE,
+    INVALID,
+    LEGACY_OPPOSITE_SIGN_MESSAGE,
+    REVIEW_NEEDED,
+    CreationResult,
+)
 from core.money import (
+    EXPENSE,
+    INCOME,
     AmountError,
     amounts_match,
     parse_localized_amount,
@@ -63,8 +72,26 @@ class TransactionsClient:
         return self.list_all(params=params)
 
     def exists(self, transaction: Transaction) -> bool:
+        """Whether Sure already has this transaction with the same direction."""
         # Signed amount in Sure's entry convention (positive = outflow).
         amount = to_sure_entry_amount(transaction.amount, transaction.nature)
+        return self._find_match(transaction, amount, transaction.nature)
+
+    def legacy_opposite_sign_candidate(self, transaction: Transaction) -> bool:
+        """Whether Sure has this transaction with the *opposite* direction.
+
+        Releases before #3 took the direction from TRNTYPE instead of the
+        sign of TRNAMT, so e.g. a DEP of +100.10 was posted as a 100.10
+        expense. Such a row is invisible to exists(), and posting again would
+        double-count the money, so it has to be reviewed instead.
+        """
+        amount = to_sure_entry_amount(transaction.amount, transaction.nature)
+        if amount.is_zero():
+            return False  # a zero amount has no direction to get wrong
+        opposite = EXPENSE if transaction.nature == INCOME else INCOME
+        return self._find_match(transaction, amount.copy_negate(), opposite)
+
+    def _find_match(self, transaction: Transaction, amount, nature) -> bool:
         amount_str = to_api_string(amount)
 
         params = {
@@ -80,7 +107,7 @@ class TransactionsClient:
         # Sure's type filter is strict (income: amount < 0, expense: amount > 0),
         # so a zero amount would never match it.
         if not amount.is_zero():
-            params["type"] = transaction.nature
+            params["type"] = nature
 
         if transaction.name:
             params["search"] = transaction.name
@@ -118,14 +145,14 @@ class TransactionsClient:
         # An amount of 0 is valid; only None / blank values count as missing.
         if any(value is None or (isinstance(value, str) and not value.strip()) for value in required):
             log(f"[ERROR] Missing required transaction fields: {required}")
-            return CreationResult(is_successful=False, is_duplicate=False, message="Missing required transaction fields")
+            return CreationResult(is_successful=False, is_duplicate=False, message="Missing required transaction fields", status=INVALID)
             #raise ValueError("Missing required transaction fields")
 
         try:
             validate_sure_amount(transaction.amount)
         except AmountError as e:
             log(f"[ERROR] Unsupported transaction amount: {e}")
-            return CreationResult(is_successful=False, is_duplicate=False, message=str(e))
+            return CreationResult(is_successful=False, is_duplicate=False, message=str(e), status=INVALID)
 
         # checking if the transaction exists
         if self.exists(transaction):
@@ -138,7 +165,22 @@ class TransactionsClient:
                 f"Nature: {transaction.nature}"
             )
 
-            return CreationResult(is_successful=True, is_duplicate=True, message="Duplicate transaction")
+            return CreationResult(is_successful=True, is_duplicate=True, message="Duplicate transaction", status=DUPLICATE)
+
+        if self.legacy_opposite_sign_candidate(transaction):
+            # Do not post and do not touch the remote row. Deliberately no
+            # payee or amount in this log line.
+            log(
+                f"[REVIEW] Transaction not sent, legacy opposite-sign candidate | "
+                f"Account: {transaction.account_id} | "
+                f"Date: {transaction.date}"
+            )
+            return CreationResult(
+                is_successful=False,
+                is_duplicate=False,
+                message=LEGACY_OPPOSITE_SIGN_MESSAGE,
+                status=REVIEW_NEEDED,
+            )
 
         payload = {"transaction": transaction.to_json()}
         log(
@@ -153,4 +195,4 @@ class TransactionsClient:
         response = self.base.post("/transactions", json=payload)
         log(f"Transaction created: {response}")
         #return response.get("transaction", response)
-        return CreationResult(is_successful=True, is_duplicate=False, message="Transaction created successfully")
+        return CreationResult(is_successful=True, is_duplicate=False, message="Transaction created successfully", status=CREATED)

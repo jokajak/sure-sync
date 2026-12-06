@@ -61,17 +61,17 @@ def parse_decimal(value) -> Decimal:
     elif isinstance(value, str):
         text = value.strip()
         if not _DECIMAL_RE.match(text):
-            raise AmountError(f"Invalid amount: {value!r}")
+            raise AmountError("Invalid amount: not a plain finite decimal")
         try:
             result = Decimal(text)
         except InvalidOperation as e:  # pragma: no cover - regex guards this
-            raise AmountError(f"Invalid amount: {value!r}") from e
+            raise AmountError("Invalid amount: not a plain finite decimal") from e
     else:
         # float included: it is already inexact, refuse to guess.
         raise AmountError(f"Invalid amount type: {type(value).__name__}")
 
     if not result.is_finite():
-        raise AmountError(f"Invalid amount: {value!r}")
+        raise AmountError("Invalid amount: not a plain finite decimal")
     return result
 
 
@@ -106,17 +106,17 @@ def validate_sure_amount(amount: Decimal) -> Decimal:
 
     if fraction_digits > MAX_FRACTION_DIGITS:
         raise AmountError(
-            f"Amount {to_api_string(amount)} has {fraction_digits} fractional digits; "
+            f"Amount has {fraction_digits} fractional digits; "
             f"Sure stores at most {MAX_FRACTION_DIGITS}"
         )
     if integer_digits > MAX_INTEGER_DIGITS:
         raise AmountError(
-            f"Amount {to_api_string(amount)} has {integer_digits} integer digits; "
+            f"Amount has {integer_digits} integer digits; "
             f"Sure stores at most {MAX_INTEGER_DIGITS}"
         )
     if significant_digits > MAX_SIGNIFICANT_DIGITS:
         raise AmountError(
-            f"Amount {to_api_string(amount)} has {significant_digits} significant digits; "
+            f"Amount has {significant_digits} significant digits; "
             f"at most {MAX_SIGNIFICANT_DIGITS} survive Sure's API without rounding"
         )
     return amount
