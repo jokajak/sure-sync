@@ -221,19 +221,26 @@ def plan_reconciliation(
         unreferenced = [item for item in available if item.stable_ref is None]
 
         if with_ref and unreferenced:
-            # A single new ref may bind an unreferenced historical row if
-            # coverage is complete and no other row is competing for it.
+            # Permit binding only when the residual group is genuinely 1:1.
+            # A different unmatched stable ID still counts against complete
+            # coverage, even though it is not itself a compatible candidate.
+            covered = is_covered(fingerprint)
             if (
-                is_covered(fingerprint)
-                and len(group) == len(unreferenced) == 1
+                covered
+                and len(group) == len(available) == 1
                 and unreferenced[0].canonical_id not in reserved
             ):
                 decide(with_ref[0], Outcome.MATCH, Reason.OCCURRENCE, unreferenced)
             else:
+                reason = (
+                    Reason.COVERAGE_SHORTFALL
+                    if covered and len(group) < len(available)
+                    else Reason.MIXED_REFS
+                )
                 for row in with_ref:
-                    decide(row, Outcome.REVIEW, Reason.MIXED_REFS, unreferenced)
+                    decide(row, Outcome.REVIEW, reason, unreferenced)
                 for row in without_ref:
-                    decide(row, Outcome.REVIEW, Reason.MIXED_REFS, available)
+                    decide(row, Outcome.REVIEW, reason, available)
             continue
 
         # Other known stable IDs cannot match a row with a different valid

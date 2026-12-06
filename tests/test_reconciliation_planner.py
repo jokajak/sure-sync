@@ -213,3 +213,25 @@ def test_surplus_still_checks_for_unconfirmed_neighbor():
         Reason.NEAR_DATE,
     ]
     assert plan.decisions[1].canonical_ids == ("old-near",)
+
+
+def test_cross_format_binding_requires_consistent_residual_count():
+    history = [Canonical("stable-history", KEY, "A"), Canonical("csv-history", KEY)]
+    new_ref = Observation("new-ref", KEY, "C")
+
+    incomplete = plan_reconciliation([new_ref], history, COVERAGE)
+    decision = incomplete.decisions[0]
+    assert decision.outcome == Outcome.REVIEW
+    assert decision.reason == Reason.COVERAGE_SHORTFALL
+    assert decision.canonical_ids == ("csv-history",)
+    assert incomplete.unconfirmed_canonical_ids == ("csv-history", "stable-history")
+
+    complete = plan_reconciliation(
+        [new_ref, Observation("exact-ref", KEY, "A")], history, COVERAGE
+    )
+    assert [decision.canonical_ids for decision in complete.decisions] == [
+        ("csv-history",),
+        ("stable-history",),
+    ]
+    assert all(decision.outcome == Outcome.MATCH for decision in complete.decisions)
+    assert not complete.unconfirmed_canonical_ids
