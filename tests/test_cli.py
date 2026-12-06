@@ -389,3 +389,26 @@ def test_ensure_data_path_env_respects_existing(tmp_path):
     assert result == tmp_path / "custom"
     assert env["DATA_PATH"] == str(tmp_path / "custom")
     assert result.is_dir()
+
+
+def test_accounts_sure_json_never_prints_url_secrets(monkeypatch, capsys):
+    """The real HTTP path (no ApiClient stub) must not echo userinfo/query."""
+    monkeypatch.setenv(
+        "API_URL", "https://cli-user:cli-pass@sure.example.test/api/v1?token=qs-secret"
+    )
+
+    def fake_get(url, **_kwargs):
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(
+            {"accounts": [{"id": "sure-1", "name": "Example"}]}
+        ).encode()
+        return response
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    assert main(["accounts", "sure", "--json"]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out) == [{"id": "sure-1", "name": "Example"}]
+    for secret in ("cli-user", "cli-pass", "qs-secret", "secret-key-value"):
+        assert secret not in out
+        assert secret not in err
