@@ -10,7 +10,8 @@ description = "Sync bank OFX exports into Sure finance, locally."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-# Mirrors requirements.txt (which remains the Docker install source).
+# Mirrors requirements.txt; Docker and CI install the hash-pinned locks generated
+# from it (docs/dependencies.md). Keep both in sync; Renovate updates them together.
 # core/migrations (env.py + versions/) ships as part of the core package and
 # is located relative to core/db.py, so no alembic.ini is needed at runtime.
 dependencies = [

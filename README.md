@@ -32,6 +32,15 @@ The current release includes a web dashboard for live status, processing statist
 - **web (optional)** – Provides monitoring, logs, and account mapping UI.
 > View the latest Docker image: [ghcr.io/shrestha-bishal/sure-sync-web:latest](https://ghcr.io/shrestha-bishal/sure-sync-web:latest)
 
+> [!IMPORTANT]
+> The published images above (`ghcr.io/shrestha-bishal/...`, also referenced
+> in `docker-compose.yml`) are built from the upstream project and **do not
+> include this fork's local-data hardening** (log redaction, safe dashboard
+> error stats, dashboard authentication, non-root/0600 file handling, archive
+> path sanitisation). Until this fork publishes its own images, build them from
+> this repository (`docker compose -f docker-compose.dev.yml up -d --build`).
+> See [docs/security.md](./docs/security.md#container-images).
+
 ## Deployment Modes
 ### **Standalone Mode (worker)**: 
 Runs only the ingestion worker without the UI.
@@ -98,6 +107,11 @@ Edit `.env` to set your Sure API credentials and folder paths. The main `.env` v
 | `DATA_PATH` | Host folder for persistent state and stats | `./data/` |
 | `API_URL` | Sure API base URL | `http://host.docker.internal:3000/api/v1/` |
 | `API_KEY` | Sure API key with read/write access | `your-api-key` |
+| `PUID` / `PGID` | Host uid/gid the containers run as (host folders must be owned by it) | `1000` |
+| `DASHBOARD_USERNAME` / `DASHBOARD_PASSWORD` | Optional HTTP Basic auth for the dashboard (recommended) | `admin` / `long-random-password` |
+| `LOG_SENSITIVE` | Log full transaction details for debugging (default `false`) | `false` |
+
+> Run `chmod 600 .env` and never commit it. See [docs/security.md](./docs/security.md) for authentication, log redaction, file permissions, backups and retention of archived statements.
 
 > To generate an API key in ~~Maybe~~ Sure, navigate to **Accounts > Settings > API Key**, select **Create New Key**, choose **Read / Write** permissions, and save the generated API key and copy the API base URL up to `/api/v1/`.
 
@@ -125,6 +139,7 @@ The service will automatically process any OFX or QFX files in the **consume/** 
 
 ### Web Dashboard (optional)
 - Access the dashboard at `http://localhost:9000` or your configured port
+- The dashboard is bound to `127.0.0.1` by default. Set `DASHBOARD_USERNAME`/`DASHBOARD_PASSWORD` before exposing it on your network (see [docs/security.md](./docs/security.md))
 - Use **Accounts** to add mapped bank accounts
 - Dashboard also shows processing statistics and current app state
 

@@ -1,0 +1,137 @@
+"""Safe, non-sensitive error categories for user-visible state.
+
+Exception text can contain payees, amounts, account numbers and full API
+URLs (``requests.HTTPError`` embeds the request URL including its query
+string). ``stats.json`` is served by the dashboard at ``/api/stats``, so only
+a fixed category plus explicitly safe context is stored there; full exception
+text goes to ``log_sensitive()`` only.
+"""
+
+import re
+
+import requests
+
+from core.helpers.redact import MASK
+
+UNSUPPORTED_FILE = "unsupported_file"
+UNMAPPED_ACCOUNT = "unmapped_account"
+PARSE_ERROR = "parse_error"
+SURE_API_ERROR = "sure_api_error"
+INTERNAL_ERROR = "internal_error"
+ARCHIVE_ERROR = "archive_error"
+# Archive destination failed its preflight; nothing was sent to Sure.
+ARCHIVE_UNAVAILABLE = f"{ARCHIVE_ERROR}:unavailable"
+# Archiving failed; the input file was left in place.
+ARCHIVE_NOT_REMOVED = f"{ARCHIVE_ERROR}:not_removed"
+
+
+class SafeError(ValueError):
+    """An error whose ``safe_message`` may be shown on the dashboard.
+
+    Subclasses ``ValueError`` for compatibility with existing handlers.
+    ``safe_message`` must not contain payees, amounts or unmasked identifiers.
+    """
+
+    category = INTERNAL_ERROR
+
+    def __init__(self, safe_message: str = ""):
+        super().__init__(safe_message)
+        self.safe_message = safe_message
+
+
+class UnsupportedFileError(SafeError):
+    category = UNSUPPORTED_FILE
+
+
+class UnmappedAccountError(SafeError):
+    category = UNMAPPED_ACCOUNT
+
+
+def classify_error(error) -> str:
+    """Return a safe ``category[: context]`` string for ``error``.
+
+    Never includes the exception's own message unless it is a ``SafeError``
+    whose message matches the closed grammar in ``SAFE_ERROR_RE``; otherwise
+    only the bare category is returned.
+    """
+    # Exceptions may carry a fixed code (e.g. core.helpers.file.ArchiveError).
+    safe_code = getattr(error, "safe_code", None)
+    if is_safe_error_code(safe_code):
+        return safe_code
+
+    if isinstance(error, SafeError):
+        if error.safe_message:
+            code = f"{error.category}: {error.safe_message}"
+            if is_safe_error_code(code):
+                return code
+        return error.category
+
+    if isinstance(error, requests.HTTPError):
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        code = f"{SURE_API_ERROR}:{status}"
+        return code if is_safe_error_code(code) else SURE_API_ERROR
+    if isinstance(error, requests.Timeout):
+        return f"{SURE_API_ERROR}:timeout"
+    if isinstance(error, requests.ConnectionError):
+        return f"{SURE_API_ERROR}:connection"
+    if isinstance(error, requests.RequestException):
+        # Includes requests.JSONDecodeError (unreadable API reply).
+        return SURE_API_ERROR
+
+    # ofxparse raises ValueError/KeyError/IndexError or OfxParserException
+    # (UnicodeDecodeError is a ValueError) for malformed statements.
+    if isinstance(error, (ValueError, KeyError, IndexError)):
+        return PARSE_ERROR
+    try:
+        from ofxparse.ofxparse import OfxParserException
+
+        if isinstance(error, OfxParserException):
+            return PARSE_ERROR
+    except ImportError:  # pragma: no cover - ofxparse is a hard dependency
+        pass
+
+    return INTERNAL_ERROR
+
+
+LEGACY_ERROR = "legacy_error"
+
+# One masked account identifier as produced by ``mask_account``: the mask,
+# optionally followed by the last 4 alphanumeric characters.
+_MASKED_ID = re.escape(MASK) + r"(?:[A-Za-z0-9]{4})?"
+
+# Closed grammar of every ``last_error`` value that may be stored in or
+# served from ``stats.json``. Bare codes, plus a fixed set of suffixes; no
+# free text is accepted after a known prefix.
+SAFE_ERROR_RE = re.compile(
+    "|".join(
+        (
+            "-",
+            re.escape(UNSUPPORTED_FILE) + r"(?:: no transactions found)?",
+            re.escape(UNMAPPED_ACCOUNT)
+            + rf"(?:: account {_MASKED_ID}(?::{_MASKED_ID})? is not mapped)?",
+            re.escape(PARSE_ERROR),
+            re.escape(SURE_API_ERROR) + r"(?::(?:[0-9]{3}|timeout|connection))?",
+            re.escape(INTERNAL_ERROR),
+            re.escape(ARCHIVE_ERROR) + r"(?::(?:unavailable|not_removed))?",
+            re.escape(LEGACY_ERROR),
+        )
+    )
+)
+
+
+def is_safe_error_code(value) -> bool:
+    """True if ``value`` fully matches the closed ``last_error`` grammar."""
+    return isinstance(value, str) and SAFE_ERROR_RE.fullmatch(value) is not None
+
+
+def sanitize_stored_error(value) -> str:
+    """Validate a ``last_error`` value before storing or serving it.
+
+    Used both when writing and when loading ``stats.json``. Older releases
+    stored raw exception text there, so anything that does not fully match
+    ``SAFE_ERROR_RE`` (including a known category followed by free text)
+    becomes ``legacy_error``. ``None``/empty mean "no error" (``-``).
+    """
+    if value is None or value == "":
+        return "-"
+    return value if is_safe_error_code(value) else LEGACY_ERROR

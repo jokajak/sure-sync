@@ -83,3 +83,15 @@ A change is **breaking** (major bump) if it includes any of:
 Other `feat` changes bump the minor version; `fix` and `perf` bump the patch
 version. While the project is `0.x`, breaking changes bump the minor version
 and everything else bumps the patch version; `1.0.0` marks a stable contract.
+
+## Dependencies
+
+Edit `requirements.txt` or `requirements-postgres.txt`, then regenerate the
+hash-pinned locks and commit them together; the image and CI install only the
+locks. To run the tests, install a lock with `--require-hashes` and then
+`requirements-test.txt`. Keep `pyproject.toml` in step with the inputs.
+
+Renovate only opens dependency PRs; nothing is automerged, and a maintainer
+reviews and merges each one. Automerge needs an explicit opt-in from the
+repository owner. The commands, and how Renovate PRs are triaged via the
+Dependency Dashboard, are in [docs/dependencies.md](docs/dependencies.md).
