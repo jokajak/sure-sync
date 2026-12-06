@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "sure-sync-api-key"
+description = "Sure Sync deployment API key"
+regex = '''(?mi)^[ \t]*(?:export[ \t]+)?API_KEY[ \t]*=[ \t]*['"]?([^\s'"#]+)'''
+secretGroup = 1
+keywords = ["api_key"]

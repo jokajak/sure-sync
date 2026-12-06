@@ -3,3 +3,22 @@ account-mapping.yml
 __pycache__/
 *.log
 data
+# Local configuration, statements, and database files. Use tests/fixtures
+# only for fixtures generated entirely from invented data.
+.env.*
+!.env.example
+*.ofx
+*.qfx
+*.csv
+!tests/fixtures/**/*.ofx
+!tests/fixtures/**/*.qfx
+!tests/fixtures/**/*.csv
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+/archive/
+/exports/
+/statements/
