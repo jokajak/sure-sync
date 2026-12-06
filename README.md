@@ -160,3 +160,5 @@ As a token of appreciation, sponsors may have their logo and link featured in th
 [![Repo](https://img.shields.io/badge/Repository-GitHub-black?logo=github)](https://github.com/shrestha-bishal/sure-sync)
 
 © 2026 Bishal Shrestha, All rights reserved  
+
+Database setup and safe upgrades: [Database configuration](docs/database.md).
