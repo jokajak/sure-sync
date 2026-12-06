@@ -9,13 +9,40 @@ def move(src_path, dest_path):
     shutil.move(src_path, dest_path)
     log(f"Moved {os.path.basename(src_path)} to {dest_path}")
 
+DEFAULT_UMASK = 0o077
+
+
+def apply_umask():
+    """Set the process umask so files/dirs we create are private to the owner.
+
+    Defaults to ``077`` (files 0600, dirs 0700). Override with the ``UMASK``
+    environment variable (octal, e.g. ``027``) if group access is required.
+    Returns the umask that was applied.
+    """
+    raw = os.getenv("UMASK")
+    mask = DEFAULT_UMASK
+    if raw:
+        try:
+            mask = int(raw, 8)
+        except ValueError:
+            log(f"Invalid UMASK value; using {DEFAULT_UMASK:03o}")
+    os.umask(mask)
+    return mask
+
+
 def write_json(file_path: str, data: dict):
+    """Write JSON to ``file_path`` with owner-only (0600) permissions."""
     try:
         dir_name = os.path.dirname(file_path)
         if dir_name:
-            os.makedirs(dir_name, exist_ok=True)
-        with open(file_path, "w", encoding="utf-8") as f:
+            os.makedirs(dir_name, mode=0o700, exist_ok=True)
+        fd = os.open(file_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=4)
+        try:
+            os.chmod(file_path, 0o600)  # tighten files created by older versions
+        except OSError:
+            pass
     except Exception as e:
         log(f"Error writing JSON to {file_path}: {e}")
         raise e

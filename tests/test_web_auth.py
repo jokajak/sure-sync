@@ -1,0 +1,97 @@
+import base64
+import os
+import tempfile
+
+# Configure the app before importing it: web/app.py builds an ApiClient from
+# API_URL at import time and core/db.py derives the sqlite path from DATA_PATH.
+_TMP = tempfile.mkdtemp(prefix="sure-sync-web-")
+os.environ.setdefault("API_URL", "http://sure.invalid/api/v1/")
+os.environ.setdefault("API_KEY", "test-api-key")
+os.environ.setdefault("DATA_PATH", _TMP)
+os.environ.pop("DASHBOARD_USERNAME", None)
+os.environ.pop("DASHBOARD_PASSWORD", None)
+
+_saved_umask = os.umask(0o022)
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+import web.app as web_app  # noqa: E402
+
+os.umask(_saved_umask)  # web.app applies a 077 umask; don't leak it to other tests
+
+
+def _basic(user, password):
+    token = base64.b64encode(f"{user}:{password}".encode()).decode()
+    return {"Authorization": f"Basic {token}"}
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """Never reach the Sure API from tests."""
+    monkeypatch.setattr(web_app.api_client, "get_accounts", lambda params=None: [])
+    monkeypatch.setattr(
+        web_app.api_client, "get_transactions", lambda params=None: {"transactions": []}
+    )
+
+    def _blocked(*args, **kwargs):  # pragma: no cover - safety net
+        raise AssertionError("network access attempted in tests")
+
+    monkeypatch.setattr("requests.get", _blocked)
+    monkeypatch.setattr("requests.post", _blocked)
+
+
+@pytest.fixture
+def client():
+    return TestClient(web_app.app)
+
+
+@pytest.fixture
+def creds(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_USERNAME", "admin")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "s3cret-pass")
+    return ("admin", "s3cret-pass")
+
+
+def test_no_credentials_keeps_dashboard_open(monkeypatch, client):
+    monkeypatch.delenv("DASHBOARD_USERNAME", raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+    assert client.get("/api/stats").status_code == 200
+
+
+def test_unauthenticated_request_rejected(creds, client):
+    res = client.get("/api/stats")
+    assert res.status_code == 401
+    assert res.headers["WWW-Authenticate"].startswith("Basic")
+
+
+def test_wrong_credentials_rejected(creds, client):
+    assert client.get("/api/stats", headers=_basic("admin", "nope")).status_code == 401
+    assert client.get("/api/stats", headers=_basic("nope", creds[1])).status_code == 401
+    assert client.get("/api/stats", headers={"Authorization": "Basic !!!"}).status_code == 401
+
+
+def test_authenticated_request_allowed(creds, client):
+    assert client.get("/api/stats", headers=_basic(*creds)).status_code == 200
+
+
+def test_auth_covers_pages_static_and_mutations(creds, client):
+    assert client.get("/").status_code == 401
+    assert client.get("/static/style.css").status_code == 401
+    assert client.delete("/api/accounts/1").status_code == 401
+    assert client.get("/static/style.css", headers=_basic(*creds)).status_code == 200
+
+
+def test_partial_configuration_fails_closed(monkeypatch, client):
+    monkeypatch.setenv("DASHBOARD_USERNAME", "admin")
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+    assert client.get("/api/stats").status_code == 503
+
+
+def test_startup_warning_when_unauthenticated(monkeypatch, capsys):
+    from web.auth import log_auth_status
+
+    monkeypatch.delenv("DASHBOARD_USERNAME", raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+    log_auth_status()
+    assert "authentication is disabled" in capsys.readouterr().out

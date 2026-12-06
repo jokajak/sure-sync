@@ -1,4 +1,6 @@
+import os
 from fastapi import APIRouter
+from core.config import DATA_PATH
 from core.models.stats import AppStats
 from core.models.account import Account
 from core.services.account_service import get_accounts as get_all_accounts, create_account, update_account, delete_account, get_account_by_id, get_account_sync as get_all_account_sync
@@ -8,11 +10,10 @@ from typing import Optional
 
 router = APIRouter(prefix="/api")
 
-DATA_PATH = "/app/data"
 
 @router.get('/stats')
 async def stats():
-    return AppStats.load(DATA_PATH + "/stats.json")
+    return AppStats.load(os.path.join(DATA_PATH, "stats.json"))
 
 @router.post("/accounts")
 async def create_accounts(account: Account):

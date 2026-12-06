@@ -1,5 +1,6 @@
 import os
 from core.helpers.logger import log
+from core.helpers.redact import mask_account_key
 from core.services.transaction_service import create_transaction
 from core.services.account_service import upsert_account_sync
 from core.models.transaction import Transaction
@@ -44,8 +45,9 @@ class OFXProcessor:
                 mapping = self.valid_mappings.get(key)
 
                 if not mapping:
-                    log(f"Account {key} not mapped. Skipping.")
-                    raise ValueError(f"Account {key} is not mapped")
+                    masked_key = mask_account_key(key)
+                    log(f"Account {masked_key} not mapped. Skipping.")
+                    raise ValueError(f"Account {masked_key} is not mapped")
 
 
                 mapped_transactions.append({

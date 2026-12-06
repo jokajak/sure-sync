@@ -8,9 +8,15 @@ from fastapi.responses import HTMLResponse
 from web.routes.api import router as api_router
 from core.services.account_service import get_accounts
 from core.db import init_db
+from core.helpers.file import apply_umask
+from web.auth import BasicAuthMiddleware, log_auth_status
 from datetime import datetime
 
+# Restrict permissions of files we create (sqlite db, stats.json)
+apply_umask()
+
 app = FastAPI()
+app.add_middleware(BasicAuthMiddleware)
 app.include_router(api_router)
 
 api_client = ApiClient(base_url=API_URL, api_key=API_KEY)
@@ -21,6 +27,7 @@ templates = Jinja2Templates(directory="web/templates")
 
 @app.on_event("startup")
 def startup_event():
+    log_auth_status()
     init_db()
     print("Database initialised successfully.")
 

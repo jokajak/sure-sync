@@ -1,5 +1,6 @@
 from dataclasses import dataclass, asdict, field
 from core.helpers.file import read_json, write_json
+from core.helpers.redact import redact_text
 from typing import List
 from datetime import datetime
 
@@ -77,22 +78,26 @@ class AppStats:
         return cls(
             metrics=metric_obj,
             accounts=accounts,
-            last_file=stats_data.get("last_file", "-"),
-            last_error=stats_data.get("last_error", "-")
+            last_file=redact_text(stats_data.get("last_file", "-")),
+            # Redact on load too: older versions stored raw error text.
+            last_error=redact_text(stats_data.get("last_error", "-"))
         )         
 
     def on_success(self, file_name: str, file_path: str):
         self.metrics.processed += 1
         self.metrics.success += 1
-        self.last_file = file_name
+        self.last_file = redact_text(file_name)
         self.last_error = "-"
         self.save(file_path)
 
     def on_failure(self, file_name: str, error: Exception, file_path: str):
         self.metrics.processed += 1
         self.metrics.failed += 1
-        self.last_file = file_name
-        self.last_error = str(error)
+        self.last_file = redact_text(file_name)
+        # Errors (e.g. requests.HTTPError) can embed full API URLs with
+        # payees/amounts in the query string, and account numbers. stats.json
+        # is served by the dashboard, so only keep redacted text.
+        self.last_error = redact_text(str(error))
         self.save(file_path)
 
     def save(self, file_path: str):
