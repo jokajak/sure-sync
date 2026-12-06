@@ -4,10 +4,13 @@ FROM python:3.12-slim AS base
 # Set workdir
 WORKDIR /app
 COPY core/ ./core/
-COPY requirements.txt .
+COPY requirements.txt requirements-postgres.txt ./
 
 # Install dependencies
-RUN pip install --no-cache-dir -r requirements.txt
+ARG INSTALL_POSTGRES=false
+RUN if [ "$INSTALL_POSTGRES" = "true" ]; then \
+    pip install --no-cache-dir -r requirements.txt -r requirements-postgres.txt; \
+    else pip install --no-cache-dir -r requirements.txt; fi
 ENV PYTHONPATH=/app
 
 # Stage 2: worker
