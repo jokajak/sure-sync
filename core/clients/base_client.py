@@ -44,15 +44,33 @@ class BaseClient:
         res.raise_for_status()
         return res.json()
 
+    def get_response(self, path, params=None):
+        """GET and return the raw ``requests.Response`` without raising.
+
+        Redirects are not followed, so the API key is only ever sent to the
+        configured origin. Transport errors (timeout, connection) still raise.
+        """
+        return requests.get(
+            f"{self.base_url}{path}",
+            headers=self._headers(),
+            params=params,
+            timeout=DEFAULT_TIMEOUT,
+            allow_redirects=False,
+        )
+
     def post_response(self, path, json=None):
         """POST and return the raw ``requests.Response`` without raising.
 
         For callers that need the status code and headers (201 vs 200,
-        ``Retry-After``). Transport errors (timeout, connection) still raise.
+        ``Retry-After``). Redirects are not followed: the API key and the
+        write stay on the configured origin (requests only strips
+        ``Authorization`` on a cross-host redirect, not ``X-Api-Key``).
+        Transport errors (timeout, connection) still raise.
         """
         return requests.post(
             f"{self.base_url}{path}",
             headers=self._headers(),
             json=json,
             timeout=DEFAULT_TIMEOUT,
+            allow_redirects=False,
         )

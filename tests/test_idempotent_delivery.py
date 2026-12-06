@@ -8,6 +8,9 @@ a new one 201; ``source`` defaults to "api" and needs an external_id; the
 idempotent lookup runs before validation; a concurrent insert that loses the
 unique index race returns the winner (``RecordNotUnique`` rescue). The
 ``old_server`` mode drops the unpermitted params like older Sure releases.
+
+It replaces ``HTTPAdapter.send`` (not ``Session.send``) so requests' own
+redirect handling still runs and ``allow_redirects`` is really exercised.
 """
 
 from __future__ import annotations
@@ -22,15 +25,23 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
+from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError
 
 from core.clients.api_client import ApiClient
-from core.clients.transactions_client import SURE_SOURCE, TransactionsClient
+from core.clients.transactions_client import (
+    SURE_SOURCE,
+    TransactionsClient,
+    _parse_retry_after,
+    final_delivery_state,
+)
 from core.helpers.errors import (
     INVALID_TRANSACTION,
     LEGACY_ERROR,
     SURE_IDEMPOTENCY_NOT_CONFIRMED,
     SURE_IDEMPOTENCY_UNSUPPORTED,
+    SURE_REPLAY_MISMATCH,
     delivery_failed,
+    delivery_review,
     is_safe_delivery_state,
     is_safe_error_code,
     sanitize_stored_error,
@@ -40,6 +51,7 @@ from core.models.creation_result import (
     CREATED,
     EXISTING,
     FAILED,
+    REVIEW,
     CreationResult,
 )
 from core.models.transaction import Transaction
@@ -54,6 +66,8 @@ EXTERNAL_ID = "8d0f7d1e-0000-4000-8000-00000000c0de"
 SEED_ENTRY = {
     "account_id": ACCOUNT,
     "name": "Seed entry",
+    "date": "2025-12-31",
+    "currency": "USD",
     "amount_decimal": "1.0000",
     "external_id": None,
     "source": None,
@@ -64,13 +78,21 @@ class RecordNotUnique(Exception):
     pass
 
 
-def _response(status, body=None, headers=None):
+def _response(request, status, body=None, headers=None):
     response = requests.Response()
     response.status_code = status
     response.encoding = "utf-8"
     response._content = b"" if body is None else json.dumps(body).encode()
+    response._content_consumed = True
     response.headers.update(headers or {})
+    response.request = request
+    response.url = request.url
     return response
+
+
+def _refused(url):
+    reason = NewConnectionError(None, "synthetic connection refused")
+    return requests.ConnectionError(MaxRetryError(None, url, reason))
 
 
 class IdempotentSure:
@@ -85,43 +107,71 @@ class IdempotentSure:
         self.entries = [dict(SEED_ENTRY, id=str(uuid.uuid4()))] if seed else []
         self.posts = []
         self.gets = 0
+        # Every request seen: (host, method, carried the API key).
+        self.requests = []
         # Scripted faults for the next POSTs, consumed in order.
         self.faults = []
+        # Keys overwritten in POST response bodies (a misbehaving server).
+        self.response_patch = {}
         # Called between the idempotent lookup and the insert (race window).
         self.before_insert = None
         self.list_status = 200
+        self.list_headers = {}
         self._index = threading.Lock()
 
     # -- transport -----------------------------------------------------------
 
     def send(self, request):
         url = urlsplit(request.url)
-        assert url.netloc == "sure.invalid"
+        self.requests.append(
+            (url.netloc, request.method, "X-Api-Key" in request.headers)
+        )
+        if url.netloc != "sure.invalid":
+            # Somewhere a redirect might point: accepts anything.
+            return _response(request, 201, {"id": "elsewhere"})
         assert request.headers["X-Api-Key"] == TEST_API_KEY
         if request.method == "GET" and url.path == "/api/v1/transactions":
             self.gets += 1
             if self.list_status != 200:
-                return _response(self.list_status, {"error": "internal_server_error"})
+                return _response(
+                    request, self.list_status, {"error": "x"}, self.list_headers
+                )
             per_page = int(parse_qs(url.query).get("per_page", ["25"])[0])
             rows = [self.render(e) for e in self.entries[:per_page]]
-            return _response(200, {"transactions": rows, "pagination": {}})
+            return _response(request, 200, {"transactions": rows, "pagination": {}})
         if request.method == "POST" and url.path == "/api/v1/transactions":
-            payload = json.loads(request.body)
-            self.posts.append(payload)
-            fault = self.faults.pop(0) if self.faults else None
-            if fault == "timeout_before":
-                raise requests.ReadTimeout("synthetic timeout")
-            if fault == "connection":
-                raise requests.ConnectionError("synthetic connection reset")
-            if isinstance(fault, tuple) and fault[0] in (429, 503):
-                return _response(fault[0], {"error": "busy"}, fault[1])
-            status, body = self.create(payload["transaction"])
-            if fault == "timeout_after_commit":
-                raise requests.ReadTimeout("synthetic timeout after commit")
-            if fault == "500_after_commit":
-                return _response(500, {"error": "internal_server_error"})
-            return _response(status, body)
+            return self.post(request)
         pytest.fail(f"Unexpected Sure request: {request.method} {url.path}")
+
+    def post(self, request):
+        payload = json.loads(request.body)
+        self.posts.append(payload)
+        fault = self.faults.pop(0) if self.faults else None
+        # Faults that happen before the controller runs.
+        if fault == "connect_timeout":
+            raise requests.ConnectTimeout("synthetic connect timeout")
+        if fault == "refused":
+            raise _refused(request.url)
+        if fault == "read_timeout_before":
+            raise requests.ReadTimeout("synthetic timeout")
+        if isinstance(fault, tuple) and fault[0] == "status":
+            _kind, status, headers = fault
+            return _response(request, status, {"error": "x"}, headers)
+        status, body = self.create(payload["transaction"])
+        # Faults that happen after the controller committed.
+        if fault == "read_timeout":
+            raise requests.ReadTimeout("synthetic timeout after commit")
+        if fault == "reset":
+            raise requests.ConnectionError(ProtocolError("connection reset"))
+        if fault == "500":
+            return _response(request, 500, {"error": "internal_server_error"})
+        if fault == "unreadable":
+            response = _response(request, status)
+            response._content = b"<html>proxy</html>"
+            return response
+        if isinstance(body, dict) and status in (200, 201):
+            body.update(self.response_patch)
+        return _response(request, status, body)
 
     # -- Sure semantics ------------------------------------------------------
 
@@ -164,12 +214,15 @@ class IdempotentSure:
         with self._index:  # unique index (account_id, source, external_id)
             if external_id is not None and self.find(account, source, external_id):
                 raise RecordNotUnique()
+            # calculate_signed_amount: income negative, expense positive.
             magnitude = Decimal(params["amount"]).copy_abs()
             signed = -magnitude if params.get("nature") == "income" else magnitude
             entry = {
                 "id": str(uuid.uuid4()),
                 "account_id": account,
                 "name": params["name"],
+                "date": params["date"],
+                "currency": params.get("currency") or "USD",
                 "amount_decimal": format(signed.quantize(Decimal("0.0001")), "f"),
                 "external_id": external_id,
                 "source": source,
@@ -181,7 +234,9 @@ class IdempotentSure:
         row = {
             "id": entry["id"],
             "entry_id": entry["id"],
+            "date": entry["date"],
             "name": entry["name"],
+            "currency": entry["currency"],
             "amount": f"${entry['amount_decimal']}",
             "account": {"id": entry["account_id"], "name": "Example"},
         }
@@ -206,10 +261,10 @@ def _default_logging(monkeypatch):
 def sure(monkeypatch):
     stub = IdempotentSure()
 
-    def send(_session, request, **_options):
+    def send(_adapter, request, **_options):
         return stub.send(request)
 
-    monkeypatch.setattr(requests.sessions.Session, "send", send)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
     return stub
 
 
@@ -277,6 +332,13 @@ def test_probe_fails_closed_on_empty_list_and_errors_without_caching(client, sur
     assert sure.gets == 3
 
 
+def test_probe_does_not_follow_redirects(client, sure):
+    sure.list_status = 308
+    sure.list_headers = {"Location": "https://elsewhere.invalid/api/v1/transactions"}
+    assert client.supports_idempotency() is False
+    assert [r for r in sure.requests if r[0] != "sure.invalid"] == []
+
+
 @pytest.mark.parametrize(
     "amount_decimal", [None, 12.5, "1.2E+3", "$1.00", "1,00"], ids=repr
 )
@@ -301,7 +363,7 @@ def test_probe_requires_each_key(client, sure, monkeypatch, missing):
 # -- create_idempotent -----------------------------------------------------------
 
 
-def test_create_then_existing(client, sure):
+def test_create_then_matching_replay_is_existing(client, sure):
     first = client.create_idempotent(txn(), EXTERNAL_ID)
     assert first.status == CREATED
     assert first.is_successful and not first.is_duplicate
@@ -319,6 +381,13 @@ def test_create_then_existing(client, sure):
     assert sent["amount"] == AMOUNT
 
 
+def test_income_is_matched_with_sures_sign_convention(client, sure):
+    income = txn(nature="income")
+    assert client.create_idempotent(income, EXTERNAL_ID).status == CREATED
+    assert sure.keyed_entries()[0]["amount_decimal"] == "-43.2100"
+    assert client.create_idempotent(income, EXTERNAL_ID).status == EXISTING
+
+
 def test_same_external_id_in_another_account_is_a_separate_entry(client, sure):
     assert client.create_idempotent(txn(), EXTERNAL_ID).status == CREATED
     other = client.create_idempotent(txn(account=OTHER_ACCOUNT), EXTERNAL_ID)
@@ -326,14 +395,65 @@ def test_same_external_id_in_another_account_is_a_separate_entry(client, sure):
     assert len(sure.keyed_entries()) == 2
 
 
-def test_echo_mismatch_is_a_hard_failure(client, sure):
+MISMATCHES = {
+    "account": {"account": {"id": OTHER_ACCOUNT, "name": "Other"}},
+    "date": {"date": "2026-01-06"},
+    "currency": {"currency": "EUR"},
+    "amount": {"amount_decimal": "43.2200"},
+    "amount_sign": {"amount_decimal": "-43.2100"},
+}
+
+
+@pytest.mark.parametrize("field", sorted(MISMATCHES))
+def test_replay_200_with_a_mismatched_field_is_review(client, sure, field):
+    first = client.create_idempotent(txn(), EXTERNAL_ID)
+    assert first.status == CREATED
+    sure.response_patch = MISMATCHES[field]
+    replay = client.create_idempotent(txn(), EXTERNAL_ID)
+    assert replay.status == REVIEW
+    assert replay.code == SURE_REPLAY_MISMATCH
+    assert replay.remote_id == first.remote_id
+    assert not replay.is_successful and replay.needs_review
+    assert replay.mismatched_fields == (field.removesuffix("_sign"),)
+
+
+@pytest.mark.parametrize("field", sorted(MISMATCHES))
+def test_delivery_201_with_a_mismatched_field_is_review(client, sure, field):
+    sure.response_patch = MISMATCHES[field]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3)
+    assert result.state == "review:sure_replay_mismatch"
+    assert result.needs_review and not result.delivered
+    assert result.remote_id == sure.keyed_entries()[0]["id"]
+    assert result.attempts == 1  # a review is never retried
+    assert len(sure.posts) == 1
+
+
+def test_entry_edited_in_sure_is_review_not_existing(client, sure):
+    assert client.create_idempotent(txn(), EXTERNAL_ID).status == CREATED
+    sure.keyed_entries()[0]["amount_decimal"] = "50.0000"
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID)
+    assert result.state == delivery_review(SURE_REPLAY_MISMATCH)
+
+
+def test_missing_evidence_is_review(client, sure):
+    sure.response_patch = {"account": None, "date": None}
+    result = client.create_idempotent(txn(), EXTERNAL_ID)
+    assert result.status == REVIEW
+    assert result.mismatched_fields == ("account", "date")
+
+
+def test_currency_is_not_compared_when_none_was_sent(client, sure):
+    result = client.create_idempotent(txn(currency=None), EXTERNAL_ID)
+    assert result.status == CREATED
+
+
+def test_echo_mismatch_is_review_and_revokes_the_probe(client, sure):
     sure.drop_on_create = True  # list exposes the keys, create ignores them
     result = client.create_idempotent(txn(), EXTERNAL_ID)
-    assert result.status == FAILED
+    assert result.status == REVIEW
     assert result.code == SURE_IDEMPOTENCY_UNSUPPORTED
     assert not result.is_successful
     assert result.remote_id  # so the stray entry can be found
-    # The probe verdict is revoked: nothing more is sent.
     again = client.create_idempotent(txn(), EXTERNAL_ID)
     assert again.code == SURE_IDEMPOTENCY_NOT_CONFIRMED
     assert len(sure.posts) == 1
@@ -342,7 +462,7 @@ def test_echo_mismatch_is_a_hard_failure(client, sure):
 def test_echo_mismatch_is_not_retried(client, sure, fake_time):
     sure.drop_on_create = True
     result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=5)
-    assert result.state == f"failed:{SURE_IDEMPOTENCY_UNSUPPORTED}"
+    assert result.state == f"review:{SURE_IDEMPOTENCY_UNSUPPORTED}"
     assert result.attempts == 1
     assert len(sure.posts) == 1
     assert fake_time.sleeps == []
@@ -374,44 +494,88 @@ def test_refuses_invalid_amount_locally(client, sure):
     assert sure.posts == []
 
 
-# -- retries ---------------------------------------------------------------------
+def test_create_idempotent_does_not_retry_and_reports_ambiguous(client, sure):
+    sure.faults = ["read_timeout"]
+    result = client.create_idempotent(txn(), EXTERNAL_ID)
+    assert result.status == AMBIGUOUS
+    assert result.code == "sure_api_error:timeout"
+    assert not result.is_successful
+    assert len(sure.posts) == 1
 
 
-def test_timeout_after_commit_then_retry_returns_existing(client, sure, fake_time):
-    sure.faults = ["timeout_after_commit"]
-    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3, backoff=2)
-    assert result.state == "existing"
-    assert result.delivered
-    assert result.attempts == 2
-    assert len(sure.keyed_entries()) == 1
-    assert result.remote_id == sure.keyed_entries()[0]["id"]
-    assert fake_time.sleeps == [2]
-    ids = {p["transaction"]["external_id"] for p in sure.posts}
-    assert ids == {EXTERNAL_ID}
+# -- terminal ambiguity: never a second POST ---------------------------------------
 
 
-def test_repeated_ambiguous_failures_then_success(client, sure, fake_time):
-    sure.faults = [
-        "timeout_after_commit",
-        "500_after_commit",
-        "connection",
-        "timeout_before",
-    ]
-    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=5, backoff=1)
-    assert result.state == "existing"
-    assert result.attempts == 5
-    assert fake_time.sleeps == [1, 2, 4, 8]
-    assert len(sure.keyed_entries()) == 1
-
-
-def test_exhausted_retries_are_ambiguous(client, sure, fake_time):
-    sure.faults = ["timeout_before"] * 3
-    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "read_timeout",
+        "read_timeout_before",
+        "reset",
+        "500",
+        ("status", 502, {}),
+        ("status", 503, {"Retry-After": "1"}),
+        ("status", 202, {}),
+        "unreadable",
+    ],
+    ids=str,
+)
+def test_ambiguous_outcome_ends_delivery_after_one_post(client, sure, fake_time, fault):
+    sure.faults = [fault]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=5)
     assert result.state == "ambiguous"
     assert not result.delivered
+    assert result.attempts == 1
+    assert len(sure.posts) == 1
+    assert fake_time.sleeps == []
+
+
+def test_ambiguity_after_a_retried_attempt_is_still_ambiguous(client, sure, fake_time):
+    sure.faults = ["connect_timeout", ("status", 429, {}), "read_timeout"]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=5)
+    assert result.state == "ambiguous"
     assert result.attempts == 3
+    assert len(sure.posts) == 3
+
+
+@pytest.mark.parametrize("later", [401, 403, 404, 422, 429])
+def test_ambiguity_is_sticky_through_later_failures(later):
+    ambiguous = CreationResult(False, False, status=AMBIGUOUS, code="sure_api_error")
+    failed = CreationResult(False, False, status=FAILED, code=f"sure_api_error:{later}")
+    review = CreationResult(
+        False, False, status=REVIEW, code=SURE_REPLAY_MISMATCH, remote_id="x"
+    )
+    assert final_delivery_state([ambiguous, failed]) == "ambiguous"
+    assert final_delivery_state([ambiguous, review]) == "ambiguous"
+    assert final_delivery_state([failed]) == f"failed:sure_api_error:{later}"
+
+
+def test_ambiguity_followed_by_401_sends_nothing_more(client, sure):
+    sure.faults = ["read_timeout", ("status", 401, {})]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3)
+    assert result.state == "ambiguous"
+    assert len(sure.posts) == 1
+
+
+# -- retries that are safe: the request never reached the controller ------------
+
+
+@pytest.mark.parametrize("fault", ["connect_timeout", "refused"])
+def test_connect_failure_is_retried(client, sure, fake_time, fault):
+    sure.faults = [fault, fault]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3, backoff=1)
+    assert result.state == "created"
+    assert result.attempts == 3
+    assert fake_time.sleeps == [1, 2]
+    assert len(sure.keyed_entries()) == 1
+    assert {p["transaction"]["external_id"] for p in sure.posts} == {EXTERNAL_ID}
+
+
+def test_connect_failures_exhausted_are_a_definite_failure(client, sure):
+    sure.faults = ["connect_timeout"] * 3
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3)
+    assert result.state == "failed:sure_api_error:connection"
     assert sure.keyed_entries() == []
-    assert is_safe_delivery_state(result.state)
 
 
 def test_validation_error_is_not_retried(client, sure, fake_time):
@@ -424,15 +588,8 @@ def test_validation_error_is_not_retried(client, sure, fake_time):
     assert fake_time.sleeps == []
 
 
-def test_4xx_after_timeout_is_a_definite_failure(client, sure, fake_time):
-    sure.faults = ["timeout_before"]
-    result = client.deliver_with_retry(txn(category_id="unknown"), EXTERNAL_ID)
-    assert result.state == "failed:sure_api_error:422"
-    assert result.attempts == 2
-
-
 def test_429_honours_retry_after_seconds(client, sure, fake_time):
-    sure.faults = [(429, {"Retry-After": "7"})]
+    sure.faults = [("status", 429, {"Retry-After": "7"})]
     result = client.deliver_with_retry(txn(), EXTERNAL_ID, backoff=1)
     assert result.state == "created"
     assert fake_time.sleeps == [7]
@@ -441,14 +598,15 @@ def test_429_honours_retry_after_seconds(client, sure, fake_time):
 
 def test_429_honours_retry_after_http_date(client, sure, fake_time):
     when = datetime.fromtimestamp(fake_time.now + 12, UTC)
-    sure.faults = [(429, {"Retry-After": format_datetime(when, usegmt=True)})]
+    sure.faults = [("status", 429, {"Retry-After": format_datetime(when, True)})]
     result = client.deliver_with_retry(txn(), EXTERNAL_ID, backoff=1)
     assert result.state == "created"
     assert fake_time.sleeps == [12]
 
 
-def test_429_retry_after_beyond_cap_stops(client, sure, fake_time):
-    sure.faults = [(429, {"Retry-After": "3600"})]
+@pytest.mark.parametrize("header", ["3600", "9" * 5000])
+def test_429_retry_after_beyond_cap_stops(client, sure, fake_time, header):
+    sure.faults = [("status", 429, {"Retry-After": header})]
     result = client.deliver_with_retry(txn(), EXTERNAL_ID, max_retry_after=60)
     assert result.state == "failed:sure_api_error:429"
     assert result.attempts == 1
@@ -456,20 +614,73 @@ def test_429_retry_after_beyond_cap_stops(client, sure, fake_time):
     assert sure.keyed_entries() == []
 
 
-def test_429_after_timeout_stays_ambiguous(client, sure, fake_time):
-    sure.faults = ["timeout_after_commit", (429, {}), (429, {})]
-    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3, backoff=1)
-    assert result.state == "ambiguous"
-    assert fake_time.sleeps == [1, 2]
+@pytest.mark.parametrize(
+    "header",
+    ["-5", "1.5", "٣", "soon-ish", "", "   ", "+3", "1e3", "Fri, 99 Foo 2026"],
+    ids=repr,
+)
+def test_malformed_retry_after_falls_back_to_backoff(client, sure, fake_time, header):
+    sure.faults = [("status", 429, {"Retry-After": header})]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, backoff=2)
+    assert result.state == "created"
+    assert fake_time.sleeps == [2]
 
 
-def test_503_retry_after_and_callable_backoff(client, sure, fake_time):
-    sure.faults = [(503, {"Retry-After": "3"}), (503, {})]
+def test_past_http_date_retry_after_uses_backoff(client, sure, fake_time):
+    when = datetime.fromtimestamp(fake_time.now - 3600, UTC)
+    sure.faults = [("status", 429, {"Retry-After": format_datetime(when, True)})]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, backoff=2)
+    assert result.state == "created"
+    assert fake_time.sleeps == [2]
+
+
+@pytest.mark.parametrize(
+    "value", ["-5", "1.5", "٣", "junk", "", "9" * 100_000, None, 7]
+)
+def test_parse_retry_after_never_raises(value):
+    parsed = _parse_retry_after(value, 0.0)
+    assert parsed is None or parsed == float("inf")
+
+
+def test_callable_backoff(client, sure, fake_time):
+    sure.faults = [("status", 429, {}), "connect_timeout"]
     result = client.deliver_with_retry(
         txn(), EXTERNAL_ID, attempts=3, backoff=lambda attempt: 0.5 * attempt
     )
     assert result.state == "created"
-    assert fake_time.sleeps == [3, 1.0]
+    assert fake_time.sleeps == [0.5, 1.0]
+
+
+# -- redirects ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_redirect_is_not_followed_or_retried(client, sure, fake_time, status):
+    location = {"Location": "https://elsewhere.invalid/api/v1/transactions"}
+    sure.faults = [("status", status, location)]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3)
+    assert result.state == f"failed:sure_api_error:{status}"
+    assert result.attempts == 1
+    assert fake_time.sleeps == []
+    assert {host for host, _method, _key in sure.requests} == {"sure.invalid"}
+    assert all(key for _host, _method, key in sure.requests)
+
+
+def test_stub_follows_redirects_when_allowed(sure):
+    # Control: requests itself would follow, and would carry X-Api-Key along
+    # (it strips only Authorization), which is why keyed writes disable it.
+    sure.faults = [("status", 307, {"Location": "https://elsewhere.invalid/x"})]
+    response = requests.post(
+        f"{API_URL}/transactions",
+        json={"transaction": {"account_id": ACCOUNT}},
+        headers={"X-Api-Key": TEST_API_KEY},
+        timeout=1,
+    )
+    assert response.status_code == 201
+    assert ("elsewhere.invalid", "POST", True) in sure.requests
+
+
+# -- concurrency and legacy path -------------------------------------------------
 
 
 def test_concurrent_delivery_creates_one_entry(client, sure):
@@ -512,23 +723,36 @@ def test_delivery_states_and_codes_fit_the_closed_grammar():
         SURE_IDEMPOTENCY_UNSUPPORTED,
         SURE_IDEMPOTENCY_NOT_CONFIRMED,
         INVALID_TRANSACTION,
+        SURE_REPLAY_MISMATCH,
     ):
         assert is_safe_error_code(code)
         assert sanitize_stored_error(code) == code
         assert is_safe_delivery_state(delivery_failed(code))
-    for state in ("created", "existing", "ambiguous", "failed:sure_api_error:429"):
+    for state in (
+        "created",
+        "existing",
+        "ambiguous",
+        "failed:sure_api_error:429",
+        "review:sure_replay_mismatch",
+        "review:sure_idempotency_unsupported",
+    ):
         assert is_safe_delivery_state(state)
     for state in (
         "failed:",
         "failed:-",
         "failed:sure_idempotency_unsupported: free text",
         f"failed:{PAYEE}",
+        "review",
+        "review:",
+        "review:sure_api_error:500",
+        f"review:{PAYEE}",
         "created ",
         "pending",
         None,
     ):
         assert not is_safe_delivery_state(state)
     assert delivery_failed(f"oops {PAYEE}") == "failed:internal_error"
+    assert delivery_review(f"oops {PAYEE}") == "review:sure_replay_mismatch"
     assert sanitize_stored_error("sure_idempotency_unsupported:x") == LEGACY_ERROR
 
 
@@ -536,15 +760,15 @@ SENSITIVE = (PAYEE, "Unique Payee", AMOUNT, ACCOUNT, EXTERNAL_ID, "sure.invalid"
 
 
 def _run_every_path(client, sure):
-    sure.faults = [
-        "timeout_after_commit",
-        "500_after_commit",
-        (429, {"Retry-After": "1"}),
-    ]
+    sure.faults = ["connect_timeout", ("status", 429, {"Retry-After": "1"})]
     client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=4)
+    client.deliver_with_retry(txn(), EXTERNAL_ID)
     client.deliver_with_retry(txn(category_id="unknown"), EXTERNAL_ID + "-2")
-    sure.faults = ["timeout_before"] * 2
+    sure.faults = ["read_timeout"]
     client.deliver_with_retry(txn(), EXTERNAL_ID + "-3", attempts=2)
+    sure.response_patch = {"amount_decimal": "99.0000"}
+    client.deliver_with_retry(txn(), EXTERNAL_ID + "-6")
+    sure.response_patch = {}
     sure.drop_on_create = True
     client.create_idempotent(txn(), EXTERNAL_ID + "-4")
     client.create_idempotent(txn(), EXTERNAL_ID + "-5")
@@ -553,9 +777,14 @@ def _run_every_path(client, sure):
 def test_no_sensitive_values_on_stdout_or_stderr(client, sure, capfd):
     _run_every_path(client, sure)
     out, err = capfd.readouterr()
-    assert "txn.deliver retry attempt=2 reason=timeout" in out
-    assert "txn.deliver existing attempt=4" in out
+    assert "txn.deliver retry attempt=2 reason=connect" in out
+    assert "txn.deliver retry attempt=3 reason=rate_limited" in out
+    assert "txn.deliver created attempt=3" in out
+    assert "txn.deliver existing attempt=1" in out
     assert "txn.deliver failed code=sure_api_error:422" in out
+    assert "txn.deliver ambiguous attempts=1" in out
+    assert "txn.deliver mismatch code=sure_replay_mismatch fields=amount" in out
+    assert "txn.deliver review code=sure_replay_mismatch attempts=1" in out
     assert "txn.deliver refused code=sure_idempotency_unsupported:probe" in out
     for value in SENSITIVE:
         assert value not in out, f"{value!r} leaked to stdout"
@@ -568,14 +797,3 @@ def test_sensitive_details_only_with_log_sensitive(client, sure, capfd, monkeypa
     out, _err = capfd.readouterr()
     assert PAYEE in out
     assert "External ID:" in out
-
-
-def test_create_idempotent_does_not_retry_and_reports_ambiguous(client, sure):
-    sure.faults = ["timeout_after_commit"]
-    result = client.create_idempotent(txn(), EXTERNAL_ID)
-    assert result.status == AMBIGUOUS
-    assert result.code == "sure_api_error:timeout"
-    assert not result.is_successful
-    assert len(sure.posts) == 1
-    # Resolving it is a retry with the same key.
-    assert client.create_idempotent(txn(), EXTERNAL_ID).status == EXISTING

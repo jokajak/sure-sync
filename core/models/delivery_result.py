@@ -1,14 +1,18 @@
 from dataclasses import dataclass
 
-from core.helpers.errors import DELIVERY_CREATED, DELIVERY_EXISTING
+from core.helpers.errors import (
+    DELIVERY_CREATED,
+    DELIVERY_EXISTING,
+    DELIVERY_REVIEW_PREFIX,
+)
 
 
 @dataclass(frozen=True)
 class DeliveryResult:
     """Final outcome of ``TransactionsClient.deliver_with_retry`` (#7).
 
-    ``state`` is one of ``created``, ``existing``, ``ambiguous`` or
-    ``failed:<code>`` (see ``core.helpers.errors.is_safe_delivery_state``);
+    ``state`` is one of ``created``, ``existing``, ``ambiguous``,
+    ``review:<code>`` or ``failed:<code>`` (see ``core.helpers.errors.is_safe_delivery_state``);
     it never contains payees, amounts, identifiers or URLs.
     """
 
@@ -21,3 +25,8 @@ class DeliveryResult:
     def delivered(self) -> bool:
         """Sure holds the entry for this external_id (new or pre-existing)."""
         return self.state in (DELIVERY_CREATED, DELIVERY_EXISTING)
+
+    @property
+    def needs_review(self) -> bool:
+        """Sure returned an entry that does not match; a person must decide."""
+        return self.state.startswith(DELIVERY_REVIEW_PREFIX)

@@ -1,8 +1,10 @@
+import re
 import threading
 import time
 from email.utils import parsedate_to_datetime
 
 import requests
+from urllib3.exceptions import NewConnectionError
 
 from core.helpers.errors import (
     DELIVERY_AMBIGUOUS,
@@ -12,7 +14,9 @@ from core.helpers.errors import (
     SURE_API_ERROR,
     SURE_IDEMPOTENCY_NOT_CONFIRMED,
     SURE_IDEMPOTENCY_UNSUPPORTED,
+    SURE_REPLAY_MISMATCH,
     delivery_failed,
+    delivery_review,
 )
 from core.helpers.logger import log, log_sensitive
 from core.helpers.redact import mask_account
@@ -24,6 +28,7 @@ from core.models.creation_result import (
     FAILED,
     INVALID,
     LEGACY_OPPOSITE_SIGN_MESSAGE,
+    REVIEW,
     REVIEW_NEEDED,
     CreationResult,
 )
@@ -54,30 +59,115 @@ SURE_SOURCE = "sure_sync"
 # null, so their absence means the server predates the contract.
 IDEMPOTENCY_PROBE_KEYS = ("external_id", "source", "amount_decimal")
 
-# Retry reasons (fixed words, safe for the default log).
-RETRY_TIMEOUT = "timeout"
-RETRY_CONNECTION = "connection"
-RETRY_SERVER_ERROR = "server_error"
+# Retry reasons (fixed words, safe for the default log). Only outcomes that
+# prove the request never reached Sure's controller are retried: a failure to
+# connect, and a 429 (Sure's rate limiting answers before the controller).
+RETRY_CONNECT = "connect"
 RETRY_RATE_LIMITED = "rate_limited"
-RETRY_BAD_RESPONSE = "bad_response"
 
 DEFAULT_MAX_RETRY_AFTER = 60.0
 
+# Retry-After delta-seconds: ASCII digits only (str.isdigit() would also
+# accept e.g. Arabic-Indic digits). Longer values are treated as "too long"
+# without converting them (int() refuses very long digit strings).
+_RETRY_AFTER_SECONDS_RE = re.compile(r"[0-9]+")
+_RETRY_AFTER_MAX_DIGITS = 12
+
 
 def _parse_retry_after(value, now: float):
-    """Seconds to wait from a ``Retry-After`` header, or None if unusable."""
-    if value is None:
-        return None
-    text = str(value).strip()
-    if text.isdigit():
-        return float(text)
+    """Seconds to wait from a ``Retry-After`` header, or None.
+
+    Accepts only an ASCII integer number of seconds or a valid HTTP date (a
+    past date means 0). Anything else is treated as absent. Never raises.
+    """
     try:
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        if not text:
+            return None
+        if _RETRY_AFTER_SECONDS_RE.fullmatch(text):
+            if len(text) > _RETRY_AFTER_MAX_DIGITS:
+                return float("inf")
+            return float(int(text))
         when = parsedate_to_datetime(text)
-    except (TypeError, ValueError, IndexError):
+        if when is None or when.tzinfo is None:
+            return None
+        return max(0.0, when.timestamp() - now)
+    except Exception:  # a malformed header must never raise
         return None
-    if when is None or when.tzinfo is None:
-        return None
-    return max(0.0, when.timestamp() - now)
+
+
+def _never_sent(error) -> bool:
+    """True only if ``error`` proves the request never reached the server.
+
+    A connect timeout, or a connection that could not be established
+    (urllib3 ``NewConnectionError``, which covers DNS failures). A reset or
+    read timeout after connecting may follow a committed write.
+    """
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return True
+    if isinstance(error, requests.exceptions.ProxyError):
+        return False
+    if isinstance(error, requests.ConnectionError) and error.args:
+        reason = getattr(error.args[0], "reason", None)
+        return isinstance(reason, NewConnectionError)
+    return False
+
+
+def _expected_entry_amount(transaction: Transaction):
+    """The entry amount Sure stores for ``transaction``.
+
+    Mirrors ``calculate_signed_amount`` in Sure's API controller: income and
+    inflow become negative, expense and outflow positive, anything else is
+    stored as sent. ``amount_decimal`` uses the same convention.
+    """
+    amount = parse_decimal(transaction.amount)
+    nature = str(transaction.nature or "").lower()
+    if nature in (INCOME, "inflow"):
+        return amount.copy_abs().copy_negate()
+    if nature in (EXPENSE, "outflow"):
+        return amount.copy_abs()
+    return amount
+
+
+def _evidence_mismatches(payload: dict, transaction: Transaction) -> list[str]:
+    """Names of the fixed fields whose returned value differs from the request.
+
+    Compares the account, and the fields fixed at creation: date, currency
+    (only when one was sent; otherwise Sure picks the family currency) and
+    the signed ``amount_decimal``. Returns fixed words only.
+    """
+    mismatched = []
+
+    account = payload.get("account")
+    account_id = account.get("id") if isinstance(account, dict) else None
+    if not isinstance(account_id, str) or (
+        account_id.strip().lower() != str(transaction.account_id).strip().lower()
+    ):
+        mismatched.append("account")
+
+    expected_date = transaction.date
+    if hasattr(expected_date, "isoformat"):
+        expected_date = expected_date.isoformat()
+    if payload.get("date") != expected_date:
+        mismatched.append("date")
+
+    if transaction.currency:
+        currency = payload.get("currency")
+        if not isinstance(currency, str) or (
+            currency.strip().upper() != transaction.currency.strip().upper()
+        ):
+            mismatched.append("currency")
+
+    try:
+        returned = parse_decimal(payload.get("amount_decimal"))
+        if returned != _expected_entry_amount(transaction):
+            mismatched.append("amount")
+    except AmountError:
+        mismatched.append("amount")
+
+    return mismatched
 
 
 class TransactionsClient:
@@ -315,12 +405,13 @@ class TransactionsClient:
     # worker still uses create(); nothing here is wired into it yet.
 
     def supports_idempotency(self, refresh: bool = False) -> bool:
-        """Whether this Sure server honours ``source``/``external_id`` on create.
+        """Whether this Sure server exposes the ``source``/``external_id`` contract.
 
         Fails closed: anything other than positive evidence returns False.
         A definite verdict (a transaction was inspected) is cached for the
         lifetime of this client; errors and an empty list are not cached, so
-        a later call probes again.
+        a later call probes again. This is a field-shape check only: it is
+        never a reason to re-send a write whose outcome is unknown.
         """
         with self._probe_lock:
             if self._idempotency_supported is not None and not refresh:
@@ -335,13 +426,20 @@ class TransactionsClient:
     def _probe_idempotency(self):
         """Return ``(supported, reason, definite)``; ``reason`` is a fixed word."""
         try:
-            response = self.list(params={"per_page": 1})
+            # No redirects: the API key stays on the configured origin.
+            response = self.base.get_response("/transactions", params={"per_page": 1})
         except requests.RequestException as e:
             log_sensitive(f"Idempotency probe request failed: {e}")
             return False, "error", False
-        if not isinstance(response, dict):
+        if response.status_code != 200:
+            return False, "error", False
+        try:
+            payload = response.json()
+        except ValueError:
             return False, "malformed", False
-        transactions = response.get("transactions")
+        if not isinstance(payload, dict):
+            return False, "malformed", False
+        transactions = payload.get("transactions")
         if not isinstance(transactions, list):
             return False, "malformed", False
         if not transactions:
@@ -404,9 +502,10 @@ class TransactionsClient:
     def _attempt(self, transaction: Transaction, external_id: str):
         """Send one idempotent create.
 
-        Returns ``(result, retry_reason, retry_after)``: ``retry_reason`` is
-        None when retrying cannot change the outcome, and ``retry_after`` is
-        the server-requested wait in seconds (or None).
+        Returns ``(result, retry_reason, retry_after)``. ``retry_reason`` is
+        set only when the request provably never reached Sure's controller
+        (connect failure, 429); ``retry_after`` is the server-requested wait
+        in seconds, or None.
         """
         body = transaction.to_json()
         body["external_id"] = external_id
@@ -414,39 +513,40 @@ class TransactionsClient:
         self._log_sensitive_delivery(transaction, external_id)
 
         try:
+            # No redirects: the API key and the write stay on this origin.
             response = self.base.post_response(
                 "/transactions", json={"transaction": body}
             )
-        except requests.Timeout as e:
-            log_sensitive(f"Idempotent create timed out: {e}")
-            return _ambiguous(f"{SURE_API_ERROR}:timeout"), RETRY_TIMEOUT, None
-        except requests.ConnectionError as e:
-            log_sensitive(f"Idempotent create connection error: {e}")
-            return _ambiguous(f"{SURE_API_ERROR}:connection"), RETRY_CONNECTION, None
         except requests.RequestException as e:
-            # Malformed URL, redirect loop, ...: not a transient condition.
-            log_sensitive(f"Idempotent create request error: {e}")
+            log_sensitive(f"Idempotent create request failed: {e}")
+            if _never_sent(e):
+                return _failed(f"{SURE_API_ERROR}:connection"), RETRY_CONNECT, None
+            if isinstance(e, requests.Timeout):
+                return _ambiguous(f"{SURE_API_ERROR}:timeout"), None, None
+            if isinstance(e, requests.ConnectionError):
+                return _ambiguous(f"{SURE_API_ERROR}:connection"), None, None
             return _ambiguous(SURE_API_ERROR), None, None
 
         status = response.status_code
         code = f"{SURE_API_ERROR}:{status}"
-        retry_after = None
-        if status in (429, 503):
+        if status == 429:
+            # Rejected before the controller ran: nothing was written.
             retry_after = _parse_retry_after(
                 response.headers.get("Retry-After"), self._clock()
             )
-        if status == 429:
-            # Rejected before the request was processed: nothing was written.
             return _failed(code), RETRY_RATE_LIMITED, retry_after
+        if 300 <= status <= 399:
+            # Not followed, so not processed at the configured origin.
+            return _failed(code), None, None
         if 500 <= status <= 599:
             # Sure's create rescues every error as a 500, including errors
             # raised after the entry was saved: the write may have happened.
             log_sensitive(f"Idempotent create server error {status}: {response.text}")
-            return _ambiguous(code), RETRY_SERVER_ERROR, retry_after
+            return _ambiguous(code), None, None
         if status not in (200, 201):
             if 200 <= status <= 299:
-                return _ambiguous(code), RETRY_BAD_RESPONSE, None
-            # 4xx validation / authorization / not found: deterministic.
+                return _ambiguous(code), None, None
+            # 4xx validation / authorization / not found: not applied.
             log_sensitive(f"Idempotent create rejected {status}: {response.text}")
             return _failed(code), None, None
 
@@ -458,7 +558,7 @@ class TransactionsClient:
         remote_id = payload.get("id") if isinstance(payload, dict) else None
         if not isinstance(remote_id, str) or not remote_id:
             log_sensitive(f"Idempotent create: unreadable {status} response")
-            return _ambiguous(SURE_API_ERROR), RETRY_BAD_RESPONSE, None
+            return _ambiguous(SURE_API_ERROR), None, None
 
         if (
             payload.get("external_id") != external_id
@@ -466,7 +566,7 @@ class TransactionsClient:
         ):
             # The server ignored the idempotency params (older Sure drops
             # unpermitted params), so it may have created an entry that is
-            # not deduplicated. Never retry, and stop trusting the probe.
+            # not deduplicated. Stop trusting the probe; a person decides.
             self._idempotency_supported = False
             log_sensitive(
                 f"Idempotent create echo mismatch | Remote ID: {remote_id} | "
@@ -474,12 +574,21 @@ class TransactionsClient:
                 f"Got external_id: {payload.get('external_id')} | "
                 f"Got source: {payload.get('source')}"
             )
-            result = _failed(
-                SURE_IDEMPOTENCY_UNSUPPORTED,
-                message="Sure did not honour the idempotency key",
+            return _review(SURE_IDEMPOTENCY_UNSUPPORTED, remote_id, ()), None, None
+
+        mismatched = _evidence_mismatches(payload, transaction)
+        if mismatched:
+            # Same key, different account or creation-time fields: either the
+            # key was reused or the entry was edited in Sure. Not delivered.
+            log_sensitive(
+                f"Idempotent create {status} evidence mismatch | "
+                f"Remote ID: {remote_id} | Fields: {','.join(mismatched)} | "
+                f"Got account: {payload.get('account')} | "
+                f"Got date: {payload.get('date')} | "
+                f"Got currency: {payload.get('currency')} | "
+                f"Got amount_decimal: {payload.get('amount_decimal')}"
             )
-            result.remote_id = remote_id
-            return result, None, None
+            return _review(SURE_REPLAY_MISMATCH, remote_id, mismatched), None, None
 
         log_sensitive(f"Idempotent create {status} | Remote ID: {remote_id}")
         if status == 201:
@@ -519,10 +628,12 @@ class TransactionsClient:
     ) -> CreationResult:
         """Create ``transaction`` once per (account, SURE_SOURCE, external_id).
 
-        One request, no retry. ``status`` is CREATED (HTTP 201), EXISTING
-        (HTTP 200: Sure already had it), AMBIGUOUS (may or may not have been
-        applied) or FAILED; ``code`` holds a safe error code for the last two
-        and ``remote_id`` Sure's transaction id when one was returned.
+        One request, no retry. ``status`` is CREATED (HTTP 201) or EXISTING
+        (HTTP 200: Sure already had it), both only when the response matches
+        the request's identity, account, date, currency and amount; REVIEW
+        when it does not; AMBIGUOUS when the request may or may not have been
+        applied; or FAILED. ``code`` holds a safe error code for the last
+        three and ``remote_id`` Sure's transaction id when one was returned.
         Refuses to send anything unless ``supports_idempotency()`` is True.
         """
         refused = self._preflight(transaction, external_id)
@@ -541,19 +652,19 @@ class TransactionsClient:
         max_retry_after: float = DEFAULT_MAX_RETRY_AFTER,
         sleep=None,
     ) -> DeliveryResult:
-        """Deliver with retries, safe because the idempotency key never changes.
+        """Deliver, retrying only requests that never reached Sure.
 
-        Retries only ambiguous or transient outcomes (timeout, connection
-        error, 5xx, 429), always with the same ``external_id``, and only on a
-        server whose idempotency support was confirmed. 4xx responses and an
-        idempotency echo mismatch are never retried.
+        Retried (same ``external_id``, up to ``attempts`` POSTs): a connect
+        failure and a 429. Everything else is terminal. A read timeout, a
+        connection lost after connecting, any 5xx and an unusable 2xx end the
+        delivery as ``ambiguous`` with no further POST: the probe only shows
+        the fields exist, not that a re-POST would be deduplicated.
 
         ``backoff`` is the base delay in seconds (doubled per retry) or a
-        callable ``attempt -> seconds``. A 429/503 ``Retry-After`` is honoured
+        callable ``attempt -> seconds``. A 429 ``Retry-After`` is honoured
         when it is at most ``max_retry_after`` seconds; a longer one ends the
-        delivery instead of sleeping. ``sleep`` overrides the client's for
-        this call (the clock used for HTTP-date ``Retry-After`` is the
-        client's).
+        delivery instead of sleeping, and a malformed one is ignored.
+        ``sleep`` overrides the client's for this call.
         """
         if attempts < 1:
             raise ValueError("attempts must be at least 1")
@@ -563,50 +674,61 @@ class TransactionsClient:
         if refused is not None:
             return DeliveryResult(state=delivery_failed(refused.code), attempts=0)
 
-        saw_ambiguous = False
-        sent = 0
+        results = []
         while True:
-            sent += 1
             result, retry_reason, retry_after = self._attempt(transaction, external_id)
+            results.append(result)
             if result.status in (CREATED, EXISTING):
-                _log_outcome(result, sent)
+                _log_outcome(result, len(results))
                 state = (
                     DELIVERY_CREATED if result.status == CREATED else DELIVERY_EXISTING
                 )
                 return DeliveryResult(
-                    state=state, remote_id=result.remote_id, attempts=sent
+                    state=state, remote_id=result.remote_id, attempts=len(results)
                 )
-            saw_ambiguous = saw_ambiguous or result.status == AMBIGUOUS
-            if retry_reason is None or sent >= attempts:
+            if retry_reason is None or len(results) >= attempts:
                 break
             if callable(backoff):
-                delay = backoff(sent)
+                delay = backoff(len(results))
             else:
-                delay = backoff * 2 ** (sent - 1)
+                delay = backoff * 2 ** (len(results) - 1)
             if retry_after is not None:
                 if retry_after > max_retry_after:
-                    log(f"txn.deliver giveup attempt={sent} reason=retry_after_cap")
+                    log(
+                        f"txn.deliver giveup attempt={len(results)} "
+                        "reason=retry_after_cap"
+                    )
                     break
                 delay = max(delay, retry_after)
-            log(f"txn.deliver retry attempt={sent + 1} reason={retry_reason}")
+            log(f"txn.deliver retry attempt={len(results) + 1} reason={retry_reason}")
             sleep(delay)
 
-        # A 429 proves nothing about an earlier timed-out attempt, so that
-        # stays ambiguous. A 4xx does: Sure looks the external_id up before it
-        # validates, so a committed earlier attempt would have produced a 200.
-        if result.status == AMBIGUOUS or (
-            retry_reason == RETRY_RATE_LIMITED and saw_ambiguous
-        ):
-            log(f"txn.deliver {DELIVERY_AMBIGUOUS} attempts={sent}")
-            return DeliveryResult(
-                state=DELIVERY_AMBIGUOUS, remote_id=result.remote_id, attempts=sent
-            )
-        log(f"txn.deliver failed code={result.code} attempts={sent}")
+        state = final_delivery_state(results)
+        kind, _sep, code = state.partition(":")
+        detail = f" code={code}" if code else ""
+        log(f"txn.deliver {kind}{detail} attempts={len(results)}")
         return DeliveryResult(
-            state=delivery_failed(result.code),
-            remote_id=result.remote_id,
-            attempts=sent,
+            state=state, remote_id=results[-1].remote_id, attempts=len(results)
         )
+
+
+def final_delivery_state(results) -> str:
+    """Final delivery state for a sequence of attempt results.
+
+    Ambiguity is sticky: once any attempt may have been applied, no later
+    outcome (a 401/403, 404, 422, 429 or review; Sure checks authorization
+    and the account before its idempotent lookup) can prove it was not.
+    """
+    if any(r.status == AMBIGUOUS for r in results):
+        return DELIVERY_AMBIGUOUS
+    last = results[-1]
+    if last.status == CREATED:
+        return DELIVERY_CREATED
+    if last.status == EXISTING:
+        return DELIVERY_EXISTING
+    if last.status == REVIEW:
+        return delivery_review(last.code)
+    return delivery_failed(last.code)
 
 
 def _log_outcome(result: CreationResult, attempt: int):
@@ -633,4 +755,18 @@ def _ambiguous(code) -> CreationResult:
         message="Delivery outcome unknown",
         status=AMBIGUOUS,
         code=code,
+    )
+
+
+def _review(code, remote_id, fields) -> CreationResult:
+    # Default log: the code and the mismatched field names (fixed words).
+    log(f"txn.deliver mismatch code={code} fields={','.join(fields) or '-'}")
+    return CreationResult(
+        is_successful=False,
+        is_duplicate=False,
+        message="Sure returned a different entry; review needed",
+        status=REVIEW,
+        code=code,
+        remote_id=remote_id,
+        mismatched_fields=tuple(fields),
     )

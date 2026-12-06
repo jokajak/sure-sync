@@ -20,6 +20,11 @@ REVIEW_NEEDED = "review_needed"
 EXISTING = "existing"
 AMBIGUOUS = "ambiguous"
 FAILED = "failed"
+# REVIEW: Sure answered for this external_id, but the entry it returned does
+# not match the request (echo, account, date, currency or amount). It is not
+# delivered and is never retried; ``code`` says which check failed and
+# ``mismatched_fields`` which fields differ.
+REVIEW = "review"
 
 LEGACY_OPPOSITE_SIGN_MESSAGE = "review needed: legacy opposite-sign candidate"
 
@@ -34,7 +39,9 @@ class CreationResult:
     remote_id: str | None = None
     # Safe error code (core.helpers.errors grammar) for FAILED / AMBIGUOUS.
     code: str | None = None
+    # Field names (fixed words) that differed, for REVIEW.
+    mismatched_fields: tuple[str, ...] = ()
 
     @property
     def needs_review(self) -> bool:
-        return self.status == REVIEW_NEEDED
+        return self.status in (REVIEW_NEEDED, REVIEW)

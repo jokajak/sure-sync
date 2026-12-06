@@ -22,8 +22,15 @@ This was verified against `we-promise/sure` `main`, in
   the existing entry and is not validated again. A new entry returns
   **201**. The losing request in a concurrent insert hits the index
   (`RecordNotUnique`) and gets the winner back with a 200.
+- Authorization (`ensure_write_scope`) and the account lookup
+  (`writable_by(...).find`) run before the key lookup, so a 401, 403 or 404
+  says nothing about whether an earlier request with the key was committed.
 - The response renders the transaction at the top level (`show.json.jbuilder`)
-  and includes `id`, `external_id`, `source` and `amount_decimal`.
+  and includes `id`, `external_id`, `source`, `account.id`, `date`,
+  `currency` and `amount_decimal`. `amount_decimal` is the stored entry
+  amount, unrounded and fixed-point, positive for an outflow and negative for
+  an inflow (`calculate_signed_amount`: income and inflow negative, expense
+  and outflow positive).
 - Every other error in `create` is rescued as a **500**. That includes errors
   raised after the entry was saved, so a 500 is ambiguous.
 - Older Sure releases silently drop the unpermitted params and create a new
@@ -51,14 +58,40 @@ verdict, where a row was inspected, is cached on the client. An error or an
 empty list is not cached, so the next call probes again. A brand-new Sure
 family with no transactions cannot be confirmed until it has one.
 
-The list exposing the fields is necessary but not sufficient: a server could
-expose them without accepting them on create. So every create response must
-also **echo** the `external_id` and `source` that were sent. A mismatch is a
-hard failure (`sure_idempotency_unsupported`). It is never retried and it
-revokes the cached verdict. The entry that response created may be a
-duplicate, so its `remote_id` is returned for review. Writing a probe entry
-was rejected as an alternative because it would leave data in the user's
-books.
+The probe is a field-shape check only. It shows that the server exposes the
+fields, not that its write endpoint enforces the uniqueness semantics, so it
+is never a reason to re-send a write whose outcome is unknown (see Retry
+rules). Writing a probe entry was rejected as an alternative because it would
+leave data in the user's books.
+
+The probe GET and the create POST are sent with `allow_redirects=False`, so
+the API key stays on the configured origin. requests strips only
+`Authorization` on a cross-host redirect, not `X-Api-Key`.
+
+## Evidence check
+
+A 201 or 200 counts as delivered only if the response matches the request on
+every one of these:
+
+- **Identity:** `external_id` and `source` echo exactly what was sent. If they
+  don't, the server ignored the params and may have created an entry that is
+  not deduplicated. The result is review with code
+  `sure_idempotency_unsupported`, and the cached probe verdict is revoked.
+- **Account:** `account.id` equals the requested `account_id`, compared
+  case-insensitively.
+- **Fields fixed at creation:**
+  - `date` equals the date sent.
+  - `currency` equals the currency sent. This is checked only when a currency
+    was sent; otherwise Sure uses the family currency, which the client
+    cannot predict.
+  - `amount_decimal` equals, as a Decimal, the signed amount Sure computes
+    from the amount and nature that were sent.
+
+Any other mismatch is review with code `sure_replay_mismatch`, and
+`mismatched_fields` names the fields. Examples are a reused key, or an entry
+edited or moved in Sure after it was created. A review keeps `remote_id`, is
+never reported as delivered or existing, and is never retried. A person
+decides what happens next.
 
 ## Results
 
@@ -67,10 +100,11 @@ books.
 
 | status      | meaning                                                         |
 |-------------|-----------------------------------------------------------------|
-| `created`   | 201: a new entry was created; `remote_id` is set                |
-| `existing`  | 200: Sure already had this key; `is_duplicate=True`, `remote_id` set |
-| `ambiguous` | timeout, connection error, 5xx or an unreadable 2xx; may or may not be applied |
-| `failed`    | definitely not applied, or the echo did not match; see `code`   |
+| `created`   | 201 and the evidence matches; `remote_id` is set                |
+| `existing`  | 200 and the evidence matches; `is_duplicate=True`, `remote_id` set |
+| `review`    | 200 or 201 whose evidence does not match; `code`, `remote_id` and `mismatched_fields` are set |
+| `ambiguous` | may or may not have been applied (see below)                    |
+| `failed`    | definitely not applied; see `code`                              |
 
 If the probe has not confirmed support, nothing is sent and the call returns
 `failed` with `code = sure_idempotency_unsupported:probe`. Local validation
@@ -80,31 +114,72 @@ return `invalid_transaction`.
 ## Retry rules
 
 `deliver_with_retry(transaction, external_id, attempts=3, backoff=1.0,
-max_retry_after=60)` returns a `DeliveryResult` whose `state` is `created`,
-`existing`, `ambiguous` or `failed:<code>`. `<code>` comes from the closed
-grammar in `core/helpers/errors.py`; `is_safe_delivery_state` validates it.
+max_retry_after=60)` returns a `DeliveryResult` whose `state` is one of:
 
-- It runs only after the probe has confirmed support, and it resends exactly
-  the same `external_id` every time. That is what makes re-sending safe.
-- It retries timeouts, connection errors, 5xx, 429 and unreadable 2xx
-  responses. The delay doubles from `backoff`, or `backoff` can be a callable.
-- A 429 or 503 `Retry-After` header is honoured, as seconds or an HTTP date,
-  up to `max_retry_after`. A longer wait ends the delivery instead of
-  sleeping.
-- It never retries a 4xx other than 429, an echo mismatch or a local
-  validation failure.
-- If the last attempt was ambiguous, the result is `ambiguous`. If it was a
-  429 after an earlier ambiguous attempt, the result is also `ambiguous`. A
-  4xx after an ambiguous attempt is a definite failure, because Sure looks the
-  key up before validating, so a committed earlier attempt would have
-  returned 200.
-- `sleep` and `clock` are injectable on the `TransactionsClient` constructor.
-  `sleep` can also be passed per call.
+- `created`
+- `existing`
+- `ambiguous`
+- `review:<code>`, where `<code>` is `sure_replay_mismatch` or
+  `sure_idempotency_unsupported`
+- `failed:<code>`, where `<code>` comes from the closed grammar in
+  `core/helpers/errors.py`
+
+`is_safe_delivery_state` validates the state.
+
+It runs only after the probe has confirmed support. It retries only an attempt
+that provably never reached Sure's controller, and always resends exactly the
+same `external_id`. The retried cases are:
+
+- **Connect failures:** `requests.ConnectTimeout`, or a `ConnectionError`
+  whose cause is urllib3's `NewConnectionError`, such as a refused connection
+  or a DNS failure. A proxy error counts as ambiguous instead.
+- **429:** Sure's rate limiting answers before the controller.
+
+The delay doubles from `backoff`, or `backoff` can be a callable. A 429
+`Retry-After` is honoured if it is either an ASCII integer number of seconds
+(`[0-9]+` after trimming) or a valid HTTP date; a past date means no extra
+wait. A malformed value (signs, decimals, non-ASCII digits, garbage, empty) is
+ignored, and the normal backoff applies. Parsing never raises. A wait longer
+than `max_retry_after`, huge integers included, ends the delivery instead of
+sleeping. If the connect failures or 429s use up `attempts`, the result is
+`failed:sure_api_error:connection` or `failed:sure_api_error:429`.
+
+These outcomes are **terminal ambiguous**. Delivery stops with `ambiguous` and
+nothing more is posted:
+
+- a read timeout;
+- a connection lost after connecting;
+- any 5xx, including 503;
+- a 2xx other than 200 or 201;
+- a 200 or 201 without a readable body or `id`.
+
+These outcomes are **terminal failures** and are not retried:
+
+- any 3xx, as `sure_api_error:<status>`; the request was not processed at
+  this origin;
+- a 4xx other than 429;
+- a local validation failure (`invalid_transaction`);
+- a refusal by the probe (`sure_idempotency_unsupported:probe`).
+
+A review is terminal too.
+
+Ambiguity is sticky. Once any attempt is ambiguous, the final state is
+`ambiguous` whatever follows (`final_delivery_state`). A 401, 403 or 404
+cannot prove an earlier attempt was not committed, because Sure checks those
+before the key lookup. Resolving an ambiguous delivery is the caller's
+decision (#5), for example reconciliation or an operator. It is not an
+automatic re-POST.
+
+`sleep` and `clock` are injectable on the `TransactionsClient` constructor.
+`sleep` can also be passed per call.
 
 Default log lines carry fixed event codes only, for example
 `txn.probe idempotency=supported reason=ok`, `txn.deliver created attempt=1`,
-`txn.deliver retry attempt=2 reason=timeout`,
-`txn.deliver failed code=sure_api_error:422 attempts=1` and
+`txn.deliver retry attempt=2 reason=connect`,
+`txn.deliver failed code=sure_api_error:422 attempts=1`,
+`txn.deliver ambiguous attempts=1`,
+`txn.deliver mismatch code=sure_replay_mismatch fields=amount`,
+`txn.deliver review code=sure_replay_mismatch attempts=1` and
 `txn.deliver refused code=sure_idempotency_unsupported:probe`. The payee,
 amount, account, `external_id`, response bodies and URLs go to
 `log_sensitive()` only.
@@ -113,14 +188,11 @@ amount, account, `external_id`, response bodies and URLs go to
 
 - **Remote deletion.** If a user deletes the entry in Sure, a later request
   with the same key creates it again. The caller must not re-deliver a row
-  already marked delivered. Retries are for resolving a pending or ambiguous
-  row, not for re-syncing.
+  already marked delivered. Re-delivering is for a row that is still pending,
+  never for re-syncing.
 - **Per-account scope.** The key is unique per Sure account. Changing an
   account mapping and delivering again creates a new entry in the new
   account.
-- **No content comparison.** A 200 returns whatever entry holds the key, even
-  if someone has since renamed or edited it in Sure. The client does not
-  compare fields.
 - **Legacy rows.** Transactions created by earlier sure-sync releases have no
   `external_id`, so this contract cannot deduplicate them. Bootstrapping them
   belongs to #5 and #6. Until then the worker keeps the content-based

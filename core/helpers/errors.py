@@ -28,6 +28,9 @@ ARCHIVE_NOT_REMOVED = f"{ARCHIVE_ERROR}:not_removed"
 SURE_IDEMPOTENCY_UNSUPPORTED = "sure_idempotency_unsupported"
 # The capability probe could not confirm idempotency; nothing was sent.
 SURE_IDEMPOTENCY_NOT_CONFIRMED = f"{SURE_IDEMPOTENCY_UNSUPPORTED}:probe"
+# Sure answered for this external_id with an entry whose account, date,
+# currency or amount differs from the request: a person has to review it.
+SURE_REPLAY_MISMATCH = "sure_replay_mismatch"
 # A transaction failed local validation before any request was made.
 INVALID_TRANSACTION = "invalid_transaction"
 
@@ -123,6 +126,7 @@ SAFE_ERROR_RE = re.compile(
             re.escape(LEGACY_ERROR),
             re.escape(SURE_IDEMPOTENCY_UNSUPPORTED) + r"(?::probe)?",
             re.escape(INVALID_TRANSACTION),
+            re.escape(SURE_REPLAY_MISMATCH),
         )
     )
 )
@@ -147,18 +151,29 @@ def sanitize_stored_error(value) -> str:
 
 
 # Final states of an idempotent delivery (``TransactionsClient.
-# deliver_with_retry``): fixed words, or ``failed:`` followed by a code from
-# the closed ``last_error`` grammar above.
+# deliver_with_retry``): fixed words, ``failed:`` followed by a code from the
+# closed ``last_error`` grammar above, or ``review:`` followed by one of
+# ``REVIEW_CODES``.
 DELIVERY_CREATED = "created"
 DELIVERY_EXISTING = "existing"
 DELIVERY_AMBIGUOUS = "ambiguous"
 DELIVERY_FAILED_PREFIX = "failed:"
+# Sure returned an entry that does not match the request; never "delivered".
+DELIVERY_REVIEW_PREFIX = "review:"
+REVIEW_CODES = (SURE_REPLAY_MISMATCH, SURE_IDEMPOTENCY_UNSUPPORTED)
 
 
 def delivery_failed(code: str) -> str:
     """``failed:<code>`` for a safe ``code``; unsafe codes become ``internal_error``."""
     return DELIVERY_FAILED_PREFIX + (
         code if is_safe_error_code(code) else INTERNAL_ERROR
+    )
+
+
+def delivery_review(code: str) -> str:
+    """``review:<code>`` for a review code; anything else becomes a mismatch."""
+    return DELIVERY_REVIEW_PREFIX + (
+        code if code in REVIEW_CODES else SURE_REPLAY_MISMATCH
     )
 
 
@@ -171,4 +186,6 @@ def is_safe_delivery_state(value) -> bool:
     if value.startswith(DELIVERY_FAILED_PREFIX):
         code = value[len(DELIVERY_FAILED_PREFIX) :]
         return code != "-" and is_safe_error_code(code)
+    if value.startswith(DELIVERY_REVIEW_PREFIX):
+        return value[len(DELIVERY_REVIEW_PREFIX) :] in REVIEW_CODES
     return False
