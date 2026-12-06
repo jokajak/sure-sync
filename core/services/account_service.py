@@ -1,8 +1,7 @@
-from datetime import datetime
-
 from sqlmodel import Session, select
 
 from core.db import get_engine
+from core.helpers.clock import utc_now
 from core.models.account import Account
 from core.models.account_sync import AccountSync
 
@@ -64,7 +63,7 @@ def upsert_account_sync(account_id: int):
         if not account_sync:
             account_sync = AccountSync(account_id=account_id)
 
-        account_sync.last_synced_at = datetime.utcnow()
+        account_sync.last_synced_at = utc_now()
         session.add(account_sync)
         session.commit()
         session.refresh(account_sync)
