@@ -1,6 +1,9 @@
 import os
 import time
+
+from parsers.parser import is_ofx_statement
 from watchdog.events import FileSystemEventHandler
+
 
 class OFXHandler(FileSystemEventHandler):
     def __init__(self, process_file):
@@ -27,7 +30,7 @@ class OFXHandler(FileSystemEventHandler):
         if filename.startswith("."):
             return
 
-        if not filename.lower().endswith(".ofx"):
+        if not is_ofx_statement(filename):
             return
 
         time.sleep(1)
