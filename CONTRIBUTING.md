@@ -44,8 +44,8 @@ lowercase description, for example `fix(worker): retry Sure API timeouts`.
 | `test` | Tests only | none |
 | `ci` | GitHub Actions and CI scripts | none |
 | `build` | Dockerfile, compose, packaging | none |
-| `chore` | Maintenance; `chore(deps)` for dependency bumps | none |
-| `deps` | Dependency bumps (alternative to `chore(deps)`) | none |
+| `chore` | Maintenance; `chore(deps)` for dev/CI-only dependency bumps | none |
+| `deps` | Runtime dependency or base-image bumps (ship in images, e.g. security fixes) | patch |
 | `revert` | Reverting an earlier commit | as reverted |
 
 Mark a breaking change with `!` after the type or scope (`feat(db)!: ...`) and
