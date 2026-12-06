@@ -1,5 +1,5 @@
 # sure-sync
-**Privacy-first, Docker-based local ingestion pipeline for syncing OFX transaction files into the Sure (~~Maybe~~) Finance.**
+**Privacy-first, Docker-based local ingestion pipeline for syncing OFX and QFX transaction files into the Sure (~~Maybe~~) Finance.**
 
 `Sure Sync` is a Docker-based, localised automation service that simplifies importing bank transactions into the ~~Maybe~~ `Sure` finance platform. It is ideal for users whose banks do not provide public APIs, **offering a secure, file-driven workflow for financial data while keeping all sensitive credentials, configuration, and data local**.
 
@@ -8,11 +8,11 @@ The current release includes a web dashboard for live status, processing statist
 <img width="800" height="449" alt="Recording2026-05-28152242-ezgif com-video-to-gif-converter" src="https://github.com/user-attachments/assets/57073eec-2250-4389-b0a3-c9840887f596" />
 
 ## Key Workflow:
-- Consume OFX files – Reads exported bank statements from a local consume folder for processing.
+- Consume OFX and QFX files – Reads exported bank statements from a local consume folder for processing.
 - Account mapping – Maps bank accounts to Sure accounts using ~~a user-defined YAML configuration (<v2.0.0)~~ dashboard.
 - Deduplication – Checks for and skips transactions that have already been processed to prevent duplicates.
 - Transaction creation – Creates new transactions in ~~Maybe~~ Sure automatically.
-- Archiving – Moves processed OFX files to a local archive folder for record-keeping in a `bank/account/year/month` hierarchy with a `transaction date-range` filename.
+- Archiving – Moves processed statement files to a local archive folder for record-keeping in a `bank/account/year/month` hierarchy with a `transaction date-range` filename.
 - Localised control – Users maintain full control of credentials, configuration, and data without storing secrets in the repository.
 
 ## Features
@@ -26,7 +26,7 @@ The current release includes a web dashboard for live status, processing statist
 
 ## Components
 `Sure Sync` is designed with a modular architecture where the ingestion worker and web dashboard can run independently.
-- **worker** – Handles OFX ingestion, parsing, deduplication, and syncing to Sure.
+- **worker** – Handles OFX and QFX ingestion, parsing, deduplication, and syncing to Sure.
 > View the latest Docker image: [ghcr.io/shrestha-bishal/sure-sync-worker:latest](https://ghcr.io/shrestha-bishal/sure-sync-worker:latest)
 
 - **web (optional)** – Provides monitoring, logs, and account mapping UI.
@@ -63,7 +63,7 @@ docker pull ghcr.io/shrestha-bishal/sure-sync-web:latest
 - Docker
 - Docker Compose
 - Sure account with API access
-- Exported OFX files from your bank
+- Exported OFX or QFX files from your bank
 
 ---
 ## Quick Start
@@ -94,7 +94,7 @@ mv .env.example .env
 Edit `.env` to set your Sure API credentials and folder paths. The main `.env` variables are:
 | Variable | Description | Example |
 |---|---|---|
-| `CONSUME_PATH` | Local folder to scan for OFX files | `./consume/` |
+| `CONSUME_PATH` | Local folder to scan for OFX and QFX files | `./consume/` |
 | `DATA_PATH` | Host folder for persistent state and stats | `./data/` |
 | `API_URL` | Sure API base URL | `http://host.docker.internal:3000/api/v1/` |
 | `API_KEY` | Sure API key with read/write access | `your-api-key` |
@@ -106,10 +106,10 @@ Edit `.env` to set your Sure API credentials and folder paths. The main `.env` v
 ```bash
 docker compose up -d
 ```
-The service will automatically process any OFX files in the **consume/** folder.
+The service will automatically process any OFX or QFX files in the **consume/** folder.
 
 ### Service behavior
-- The worker service watches `CONSUME_PATH` for OFX files.
+- The worker service watches `CONSUME_PATH` for OFX and QFX files (case-insensitive).
 - Processed files are moved to `processed/` and failures to `failed/`.
 - Account mappings are managed through the web dashboard.
 
