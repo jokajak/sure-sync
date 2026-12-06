@@ -92,16 +92,25 @@ async function confirmDelete() {
     if (await deleteAccount(id)) deleteRow(btn);
 }
 
+// Resolve true only when the server confirms the delete: a 2xx response that
+// was not redirected, whose JSON body is exactly {"success": true}. The route
+// answers 200 with {"success": false} when nothing was deleted (#81).
 async function deleteAccount(id) {
-    const response = await fetch(`/api/accounts/${encodeURIComponent(id)}`, {
-        method: 'DELETE'
-    });
-
-    if (!response.ok) {
-        alert("Failed to delete account.");
-        return false;
+    let confirmed = false;
+    try {
+        const response = await fetch(`/api/accounts/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+            redirect: 'manual'
+        });
+        if (response.ok && !response.redirected && response.type !== 'opaqueredirect') {
+            const body = await response.json();
+            confirmed = body !== null && typeof body === 'object' && body.success === true;
+        }
+    } catch (error) {
+        confirmed = false;
     }
-    return true;
+    if (!confirmed) alert("Failed to delete account.");
+    return confirmed;
 }
 
 // Delete with animation
