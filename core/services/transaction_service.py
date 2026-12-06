@@ -4,6 +4,7 @@ from typing import Optional
 from sqlmodel import Session, delete, select
 
 from core.db import get_engine
+from core.helpers.clock import to_naive_utc
 from core.models.creation_result import CreationResult
 from core.models.transaction import Transaction
 from core.models.transaction_db import Transaction as TransactionDb
@@ -54,4 +55,5 @@ def get_all_transactions(
 
 
 def parse_dt(value: str):
-    return datetime.fromisoformat(value)
+    # Stored timestamps are naive UTC; compare like with like.
+    return to_naive_utc(datetime.fromisoformat(value))

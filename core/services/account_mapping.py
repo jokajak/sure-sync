@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Iterable
 
 from sqlmodel import Session, select
 
 from core.db import get_engine
+from core.helpers.clock import utc_now
 from core.models.account import Account
 
 MASK_PREFIX = "•" * 4
@@ -50,9 +50,8 @@ def upsert_mapping(
     with Session(get_engine()) as session:
         account = session.exec(_mapping_query(bank_id, account_id)).first()
         created = account is None
-        # Explicit tz-aware timestamps: sqlmodel>=0.0.50 rejects the naive
-        # values produced by the model's datetime.utcnow default factories.
-        now = datetime.now(timezone.utc)
+        # Naive UTC, matching the DateTime(timezone=False) columns.
+        now = utc_now()
         if created:
             account = Account(
                 bank_id=bank_id,
