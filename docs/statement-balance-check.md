@@ -6,7 +6,11 @@ balances, along with signed posted transactions and affirmative evidence that
 the full window is covered. All amounts must use the same ledger sign
 convention. The opening day is exclusive, the closing day inclusive. If a
 source gives intraday cutoffs or unclear coverage, do not round them to whole
-days and claim the result is verified.
+days and claim the result is verified. Supply plain Python `date` objects for
+balance points, postings, and window boundaries. A raw source `datetime`
+returns `failed/invalid_input`, not an out-of-window result. The OFX
+integration must establish whole-day ledger semantics before converting a
+timestamp to `date`; refer to #52 for the source-adapter test.
 
 - **Verified:** opening plus signed postings equals the supplied closing
   balance exactly, with no tolerance or implicit rounding.

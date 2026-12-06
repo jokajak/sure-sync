@@ -1,6 +1,6 @@
 import unittest
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal, Inexact, localcontext
 
 from core.statement_balance import (
@@ -130,6 +130,21 @@ class StatementBalanceTests(unittest.TestCase):
         self.assertEqual(
             self.check(window=reversed_window).reason, BalanceReason.INVALID_WINDOW
         )
+
+    def test_rejects_timestamps_as_invalid_not_out_of_window(self):
+        timestamp = datetime(2026, 12, 5, 12, tzinfo=UTC)
+        bad_amount = PostedAmount(self.scope, timestamp, Decimal("-2.50"))
+        bad_point = BalancePoint(self.scope, timestamp, Decimal("98.75"))
+        bad_window = replace(self.window, closing_as_of=timestamp)
+        for kwargs in (
+            {"postings": (bad_amount,)},
+            {"closing_point": bad_point},
+            {"window": bad_window},
+        ):
+            with self.subTest(kwargs=kwargs):
+                result = self.check(**kwargs)
+                self.assertIs(result.status, BalanceStatus.FAILED)
+                self.assertIs(result.reason, BalanceReason.INVALID_INPUT)
 
     def test_arithmetic_does_not_inherit_ambient_decimal_context(self):
         large = "98765432101234567890123456789.99"

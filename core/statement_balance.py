@@ -30,6 +30,7 @@ class BalanceReason(StrEnum):
     INVALID_SCOPE = "invalid_scope"
     SCOPE_MISMATCH = "scope_mismatch"
     OUT_OF_WINDOW = "out_of_window"
+    INVALID_INPUT = "invalid_input"
     INVALID_AMOUNT = "invalid_amount"
 
 
@@ -139,34 +140,28 @@ def check_statement_balance(
             continue
         if point.scope != scope:
             return result(BalanceStatus.FAILED, BalanceReason.SCOPE_MISMATCH)
+        if type(point.as_of) is not date:
+            return result(BalanceStatus.FAILED, BalanceReason.INVALID_INPUT)
         if not _valid_amount(point.amount):
             return result(BalanceStatus.FAILED, BalanceReason.INVALID_AMOUNT)
     if opening is None or closing is None:
         return result(BalanceStatus.UNAVAILABLE, BalanceReason.MISSING_BALANCE)
     if window is None or window.complete is not True:
         return result(BalanceStatus.UNAVAILABLE, BalanceReason.UNCONFIRMED_COVERAGE)
-    if (
-        type(window.opening_as_of) is not date
-        or type(window.closing_as_of) is not date
-        or window.opening_as_of >= window.closing_as_of
-    ):
+    if type(window.opening_as_of) is not date or type(window.closing_as_of) is not date:
+        return result(BalanceStatus.FAILED, BalanceReason.INVALID_INPUT)
+    if window.opening_as_of >= window.closing_as_of:
         return result(BalanceStatus.FAILED, BalanceReason.INVALID_WINDOW)
-    if (
-        type(opening.as_of) is not date
-        or type(closing.as_of) is not date
-        or opening.as_of != window.opening_as_of
-        or closing.as_of != window.closing_as_of
-    ):
+    if opening.as_of != window.opening_as_of or closing.as_of != window.closing_as_of:
         return result(BalanceStatus.UNAVAILABLE, BalanceReason.BALANCE_DATE_MISMATCH)
 
     values = [opening.amount]
     for posting in postings:
         if posting.scope != scope:
             return result(BalanceStatus.FAILED, BalanceReason.SCOPE_MISMATCH)
-        if (
-            type(posting.posted_on) is not date
-            or not window.opening_as_of < posting.posted_on <= window.closing_as_of
-        ):
+        if type(posting.posted_on) is not date:
+            return result(BalanceStatus.FAILED, BalanceReason.INVALID_INPUT)
+        if not window.opening_as_of < posting.posted_on <= window.closing_as_of:
             return result(BalanceStatus.FAILED, BalanceReason.OUT_OF_WINDOW)
         if not _valid_amount(posting.amount):
             return result(BalanceStatus.FAILED, BalanceReason.INVALID_AMOUNT)
