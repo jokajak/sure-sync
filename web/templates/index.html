@@ -119,54 +119,21 @@
                 </div>
             </div>
 
-            <div class="card uploads-card">
+            <div class="card uploads-card" id="transaction-uploads">
                 <div class="uploads-header">
                     <div class="uploads-heading">
                         <div class="label">
                             Recent Transaction Uploads
                         </div>
 
-                        <div class="uploads-filter-status" id="uploads-filter-status" aria-live="polite">
-                            <i class="fa-solid fa-layer-group"></i>
-                            <span id="uploads-filter-label">All uploads</span>
-                        </div>
+                        <div class="uploads-filter-status">{{ uploads | length }} on this page</div>
                     </div>
-
-                    <div class="uploads-filter-controls">
-                        <span class="uploads-filter-caption">
-                            <i class="fa-solid fa-filter"></i>
-                            Filter by status
-                        </span>
-
-                        <div class="uploads-stats">
-
-                        <button class="upload-stat total is-active" type="button" data-upload-filter="all" aria-pressed="true">
-                            <span class="dot"></span>
-                            <span class="text">Total</span>
-                            <span class="value" id="uploads-total">0</span>
-                        </button>
-
-                        <button class="upload-stat success" type="button" data-upload-filter="success" aria-pressed="false">
-                            <span class="dot"></span>
-                            <span class="text">Success</span>
-                            <span class="value" id="uploads-success">0</span>
-                        </button>
-
-                        <button class="upload-stat failed" type="button" data-upload-filter="failed" aria-pressed="false">
-                            <span class="dot"></span>
-                            <span class="text">Failed</span>
-                            <span class="value" id="uploads-failed">0</span>
-                        </button>
-
-                        <button class="upload-stat duplicate" type="button" data-upload-filter="duplicate" aria-pressed="false">
-                            <span class="dot"></span>
-                            <span class="text">Duplicate</span>
-                            <span class="value" id="uploads-duplicate">0</span>
-                        </button>
-
-                        </div>
-                    </div>
-
+                    <nav class="uploads-filter-controls" aria-label="Filter uploads by status">
+                        {% for name, label, url in upload_filters %}
+                            <a class="upload-stat{% if name == upload_status %} is-active{% endif %}"
+                               href="{{ url }}"{% if name == upload_status %} aria-current="true"{% endif %}>{{ label }}</a>
+                        {% endfor %}
+                    </nav>
                 </div>
 
                 <div class="uploads-table-wrapper">
@@ -182,16 +149,27 @@
                         </thead>
 
                         <tbody id="uploads-tbody">
-                            <tr class="uploads-empty" id="uploads-empty">
-                                <td colspan="5">
-                                    <i class="fa-regular fa-folder-open"></i>
-                                    <span id="uploads-empty-label">No uploads yet</span>
-                                    <button type="button" id="uploads-clear-filter">Show all uploads</button>
-                                </td>
-                            </tr>
+                            {% for tx in uploads %}
+                                {% set outcome = "duplicate" if tx.is_duplicate else "success" if tx.is_successful else "failed" %}
+                                <tr class="{{ outcome }}-row" data-status="{{ outcome }}">
+                                    <td>{{ tx.date }}</td>
+                                    <td>{{ tx.description }}</td>
+                                    <td>{{ tx.currency | upper }} {{ tx.amount }}</td>
+                                    <td>{{ account_names.get(tx.account_id, "Unknown") }}</td>
+                                    <td class="status {{ outcome }}" title="{{ tx.message or '' }}">{{ outcome | title }}</td>
+                                </tr>
+                            {% else %}
+                                <tr class="uploads-empty"><td colspan="5">No uploads found.</td></tr>
+                            {% endfor %}
                         </tbody>
                     </table>
                 </div>
+                <nav class="uploads-filter-controls" aria-label="Transaction log pages">
+                    <a id="uploads-newest" href="{{ newest_upload_url }}">Newest / refresh</a>
+                    {% if older_upload_url %}
+                        <a id="uploads-older" href="{{ older_upload_url }}">Older uploads</a>
+                    {% endif %}
+                </nav>
             </div>
         </div>
     </body>
@@ -199,5 +177,4 @@
 
 <script>
     const allSureAccounts = {{ sure_accounts | tojson }};
-    const mapped_accounts = {{ mapped_accounts | tojson }};
 </script>

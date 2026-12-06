@@ -132,3 +132,28 @@ Run `python -m pytest -q tests/test_database_migrations.py`. Add
 `SURE_SYNC_TEST_POSTGRES_URL` only when pointing at an empty, disposable test
 database; the test creates persistent test tables and rows there. Never set
 it to a deployed database. Delete the disposable database afterward.
+
+## Transaction log pages and retention
+
+The dashboard displays a bounded, newest-first page of upload attempts. Its
+status filter applies across the log, not just to rows already visible.
+Use **Older uploads** for the next page and **Newest / refresh** to go back
+and see recent uploads. Paging does not change or delete any records.
+
+`GET /api/transactions` still returns a JSON array with exact amounts as
+strings, now limited to 50 rows by default. Use `limit=1..200`; the existing
+`start_date` (exclusive) and `end_date` (inclusive) filter UTC upload
+timestamps rather than statement dates. `status` accepts `all`, `success`,
+`failed`, or `duplicate`; `order` accepts `oldest` (the existing default)
+or `newest`. Rows with the same timestamp are ordered by ID. When the
+response has an `X-Next-Cursor` header, pass its opaque value as the next
+request's `cursor` (URL-encoded) with the same dates, status and order.
+An absent header means the last page. This is not a snapshot across requests;
+start again without a cursor to see new records ahead of earlier pages.
+
+No automatic retention or pruning is enabled. Keep that default until an
+owner approves a policy and the import provenance design (#5) distinguishes
+authoritative records from disposable dashboard logs. Pagination bounds
+rows returned, not database size or scan cost; consider measuring a
+timestamp-plus-ID index (including SQLite legacy timestamp normalization)
+after the provenance migration lands.

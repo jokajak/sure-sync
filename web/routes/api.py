@@ -1,7 +1,7 @@
 import os
-from typing import Optional
+from typing import Annotated
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Query, Response
 
 from core import config
 from core.models.account import Account
@@ -14,7 +14,14 @@ from core.services.account_service import (
 )
 from core.services.account_service import get_account_sync as get_all_account_sync
 from core.services.account_service import get_accounts as get_all_accounts
-from core.services.transaction_service import get_all_transactions
+from core.services.transaction_service import (
+    LOG_MAX_CURSOR_LENGTH,
+    LOG_MAX_PAGE_SIZE,
+    LOG_PAGE_SIZE,
+    LogOrder,
+    LogStatus,
+    get_transaction_page,
+)
 
 router = APIRouter(prefix="/api")
 
@@ -57,10 +64,30 @@ async def remove_account(account_id: int):
 
 
 @router.get("/transactions")
-async def get_transactions(
-    start_date: Optional[str] = None, end_date: Optional[str] = None
+def get_transactions(
+    response: Response,
+    start_date: Annotated[str | None, Query(max_length=64)] = None,
+    end_date: Annotated[str | None, Query(max_length=64)] = None,
+    status: LogStatus = "all",
+    order: LogOrder = "oldest",
+    limit: Annotated[int, Query(ge=1, le=LOG_MAX_PAGE_SIZE)] = LOG_PAGE_SIZE,
+    cursor: Annotated[str | None, Query(max_length=LOG_MAX_CURSOR_LENGTH)] = None,
 ):
-    return get_all_transactions(start_date=start_date, end_date=end_date)
+    try:
+        page = get_transaction_page(
+            start_date=start_date,
+            end_date=end_date,
+            status=status,
+            order=order,
+            limit=limit,
+            cursor=cursor,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    response.headers["Cache-Control"] = "no-store"
+    if page.next_cursor:
+        response.headers["X-Next-Cursor"] = page.next_cursor
+    return page.rows
 
 
 @router.get("/accounts-sync")
