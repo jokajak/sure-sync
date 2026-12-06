@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -152,3 +153,50 @@ def test_failure_to_archive_failed_input_returns_and_records_safe_status(
     assert saved.metrics.failed == 1
     assert saved.last_file == "incoming statement"
     assert saved.last_error == "Archiving failed; the worker did not remove the input."
+
+
+@pytest.mark.parametrize("unsupported_operation", ["link", "directory_sync"])
+def test_unsupported_processed_archive_blocks_all_sure_requests(
+    tmp_path, monkeypatch, unsupported_operation
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "worker"))
+    processor_module = import_module("processors.ofx_processor")
+    monkeypatch.setattr(processor_module, "DATA_PATH", str(tmp_path))
+    monkeypatch.setattr(processor_module, "PROCESSED_DIR", str(tmp_path / "processed"))
+
+    source = tmp_path / "synthetic.ofx"
+    source.write_bytes(STATEMENT_ONE)
+    parser = Mock()
+    parser.parse.return_value = [
+        {"bank_id": "bank-1", "account_id": "acct-1", "date": POSTED}
+    ]
+    mapping = SimpleNamespace(
+        bank_name="Example Bank",
+        account_name="Example Account",
+        sure_account_id="fake-remote-account",
+    )
+    sure = Mock()
+    stats = AppStats()
+    processor = processor_module.OFXProcessor(
+        parser, sure, {"bank-1:acct-1": mapping}, stats
+    )
+
+    def unsupported(*_args):
+        raise OSError(errno.EOPNOTSUPP, "private unavailable archive location")
+
+    if unsupported_operation == "link":
+        monkeypatch.setattr(file.os, "link", unsupported)
+    else:
+        monkeypatch.setattr(file, "_sync_archive_directory", unsupported)
+
+    processor.process(source)
+
+    assert not sure.mock_calls
+    assert source.read_bytes() == STATEMENT_ONE
+    assert not any(path.is_file() for path in (tmp_path / "processed").rglob("*"))
+    saved = AppStats.load(str(tmp_path / "stats.json"))
+    assert saved.metrics.failed == 1
+    assert saved.last_file == "incoming statement"
+    assert (
+        saved.last_error == "Archive destination unavailable; no Sure writes attempted."
+    )

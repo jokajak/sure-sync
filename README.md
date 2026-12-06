@@ -116,6 +116,8 @@ The service will automatically process any OFX files in the **consume/** folder.
 ### Service behavior
 - The worker service watches `CONSUME_PATH` for OFX files.
 - Processed files are moved to `processed/` and failures to `failed/`.
+- Archive name collisions get a unique suffix; an existing statement is never replaced.
+- Archive volumes need hard-link and directory-sync support. The worker probes the exact processed directory before sending transactions to Sure. If that check fails, the statement stays in the inbox. If an archive fails after delivery despite the check, review the input and Sure before retrying.
 - Account mappings are managed through the web dashboard.
 
 ### Web Dashboard (optional)

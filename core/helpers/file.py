@@ -29,6 +29,37 @@ def _source_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _sync_archive_directory(directory: Path) -> None:
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def check_archive_destination(dest_path: str | Path) -> None:
+    """Verify private write, no-replace publication and sync before delivery."""
+    directory = Path(dest_path).parent
+    try:
+        _make_private_directories(directory)
+        with tempfile.NamedTemporaryFile(
+            dir=directory, prefix=".sure-archive-"
+        ) as stage:
+            stage.write(b"archive capability probe")
+            stage.flush()
+            os.fsync(stage.fileno())
+            link = Path(f"{stage.name}-link")
+            os.link(stage.name, link)
+            try:
+                _sync_archive_directory(directory)
+            finally:
+                link.unlink()
+    except OSError:
+        raise ArchiveError(
+            "Archive destination unavailable; no Sure writes attempted."
+        ) from None
+
+
 def move(src_path: str | Path, dest_path: str | Path) -> Path:
     """Archive a regular file privately, without overwriting an existing archive.
 
@@ -75,11 +106,7 @@ def move(src_path: str | Path, dest_path: str | Path) -> Path:
 
             # Commit the directory entry before touching the source. On an
             # error after publication, retain both copies rather than undoing it.
-            directory_fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+            _sync_archive_directory(destination.parent)
             if _source_identity(source.stat(follow_symlinks=False)) != _source_identity(
                 initial
             ):

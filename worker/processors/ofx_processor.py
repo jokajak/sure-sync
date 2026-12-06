@@ -1,7 +1,12 @@
 import os
 
 from core.config import DATA_PATH, FAILED_DIR, PROCESSED_DIR
-from core.helpers.file import ArchiveError, archive_file, move
+from core.helpers.file import (
+    ArchiveError,
+    archive_file,
+    check_archive_destination,
+    move,
+)
 from core.helpers.logger import log
 from core.models.transaction import Transaction
 from core.services.account_service import upsert_account_sync
@@ -52,6 +57,19 @@ class OFXProcessor:
             from_date = min(transaction_dates)
             to_date = max(transaction_dates)
 
+            # Preserve the original file-level archive layout: when a file
+            # contains multiple mappings, the last one determines its archive.
+            last_mapping = mapped_transactions[-1]["mapping"]
+            target = archive_file(
+                PROCESSED_DIR,
+                last_mapping.bank_name,
+                last_mapping.account_name,
+                file_name,
+                from_date,
+                to_date,
+            )
+            check_archive_destination(target)
+
             sure_account_ids = list(
                 {item["mapping"].sure_account_id for item in mapped_transactions}
             )
@@ -75,6 +93,8 @@ class OFXProcessor:
                 create_transaction(mapping.id, transaction, result)
                 upsert_account_sync(mapping.id)
 
+        except ArchiveError as e:
+            self._record_archive_failure(e)
         except ValueError as e:
             log(f"Unsupported file {file_name}: {e}")
             self._archive_result(
@@ -90,26 +110,20 @@ class OFXProcessor:
                 e,
             )
         else:
-            self._archive_result(
-                file_path,
-                archive_file(
-                    PROCESSED_DIR,
-                    bank_name,
-                    account_name,
-                    file_name,
-                    from_date,
-                    to_date,
-                ),
-            )
+            self._archive_result(file_path, target)
+
+    def _record_archive_failure(self, error):
+        # Don't serialize paths, filenames, OS errors, or statement content.
+        log(str(error))
+        stats_path = os.path.join(DATA_PATH, "stats.json")
+        self.stats.on_failure("incoming statement", error, stats_path)
 
     def _archive_result(self, file_path, target, processing_error=None):
         stats_path = os.path.join(DATA_PATH, "stats.json")
         try:
             move(file_path, target)
         except ArchiveError as error:
-            # Don't serialize paths, filenames, OS errors, or statement content.
-            log(str(error))
-            self.stats.on_failure("incoming statement", error, stats_path)
+            self._record_archive_failure(error)
             return
 
         file_name = os.path.basename(file_path)
