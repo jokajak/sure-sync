@@ -112,6 +112,8 @@ error **category** for the last failure, never exception text:
 | `parse_error` | The statement could not be parsed |
 | `sure_api_error:<HTTP status>` (or `:timeout`, `:connection`) | The Sure API rejected or failed a request |
 | `internal_error` | Anything else; see the worker log (with `LOG_SENSITIVE=true` for details) |
+| `archive_error:unavailable` | Archive destination failed its preflight; nothing was sent to Sure, the input stays in the inbox |
+| `archive_error:not_removed` | Archiving failed; the input was left in place |
 | `legacy_error` | Any other value (e.g. free text written by an older release), hidden |
 
 `last_error` must fully match this closed grammar, both when it is written and
@@ -129,7 +131,7 @@ is shown as `legacy_file`.
 
 Default worker logs use the same label with fixed event codes
 (`file.processing`, `file.parsed`, `file.processed`, `file.failed`,
-`file.archived`, `account.unmapped`), so a log line can be matched to the
+`file.archived`, `file.archive_failed`, `account.unmapped`), so a log line can be matched to the
 dashboard. File names and archive paths, which contain bank/account names
 and dates, are only logged with `LOG_SENSITIVE=true`.
 

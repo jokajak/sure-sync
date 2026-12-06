@@ -415,6 +415,9 @@ def test_old_stats_record_is_rewritten_safely(ingest, capsys):
         "sure_api_error:404",
         "sure_api_error:timeout",
         "sure_api_error:connection",
+        "archive_error",
+        "archive_error:unavailable",
+        "archive_error:not_removed",
     ],
 )
 def test_error_grammar_accepts_safe_codes(code):
@@ -444,6 +447,9 @@ def test_error_grammar_accepts_safe_codes(code):
         "sure_api_error:500 Alice",
         "sure_api_error:timeout?search=Alice",
         "sure_api_error:dns",
+        "archive_error: Archiving failed; the worker did not remove the input.",
+        "Archive destination unavailable; no Sure writes attempted.",
+        "archive_error:unavailable /srv/incoming/Alice.ofx",
         "legacy_error: Alice",
         "parse_error\nAlice",
         "parse_error\n",
@@ -492,9 +498,67 @@ def test_file_label_is_opaque_and_stable_within_run():
         ("ofx#3f9a-2c1b\n", LEGACY_FILE),
         (ORDINARY_NAME, LEGACY_FILE),
         ("statement_••••1234.ofx", LEGACY_FILE),
+        ("incoming statement", LEGACY_FILE),
         ("legacy_file", LEGACY_FILE),
         (42, LEGACY_FILE),
     ],
 )
 def test_file_label_grammar(value, expected):
     assert sanitize_stored_file_label(value) == expected
+
+
+@pytest.mark.parametrize("parse_fails", [False, True])
+def test_archive_failure_logs_only_label_and_code(
+    tmp_path, monkeypatch, capfd, parse_fails
+):
+    """#60 archive failures: default output has no file name, path or OS error."""
+    from importlib import import_module
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from core.helpers import file
+    from core.models.stats import AppStats
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "worker"))
+    processor_module = import_module("processors.ofx_processor")
+    monkeypatch.setattr(processor_module, "DATA_PATH", str(tmp_path))
+    monkeypatch.setattr(processor_module, "FAILED_DIR", str(tmp_path / "failed"))
+    monkeypatch.setattr(processor_module, "PROCESSED_DIR", str(tmp_path / "done"))
+
+    source = tmp_path / ORDINARY_NAME
+    source.write_text("synthetic")
+    parser = Mock()
+    if parse_fails:
+        parser.parse.side_effect = ValueError(f"bad amount {AMOUNT} for {PAYEE}")
+    else:
+        parser.parse.return_value = [
+            {"bank_id": "b-1", "account_id": "a-1", "date": None}
+        ]
+    mapping = SimpleNamespace(
+        bank_name="Alice Smith Bank",
+        account_name="Alice checking",
+        sure_account_id="remote",
+    )
+    processor = processor_module.OFXProcessor(
+        parser, Mock(), {"b-1:a-1": mapping}, AppStats()
+    )
+
+    def unavailable(*_args):
+        raise PermissionError(f"denied: {tmp_path}/Alice Smith")
+
+    monkeypatch.setattr(file.os, "link", unavailable)
+    capfd.readouterr()
+
+    processor.process(source)
+
+    captured = capfd.readouterr()
+    stats_json = (tmp_path / "stats.json").read_text()
+    label = file_label(ORDINARY_NAME)
+    code = "archive_error:not_removed" if parse_fails else "archive_error:unavailable"
+    assert f"file.archive_failed file={label} error={code}" in captured.out
+    stats = json.loads(stats_json)
+    assert stats["last_file"] == label
+    assert stats["last_error"] == code
+    surfaces = {"stdout": captured.out, "stderr": captured.err, "stats": stats_json}
+    _assert_absent(surfaces, ORDINARY_PARTS + (PAYEE, AMOUNT, str(tmp_path), "denied"))

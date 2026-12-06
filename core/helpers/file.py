@@ -1,19 +1,139 @@
 import json
 import os
 import shutil
+import stat
+import tempfile
 from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
 
+from core.helpers.errors import ARCHIVE_NOT_REMOVED, ARCHIVE_UNAVAILABLE
 from core.helpers.labels import file_label
 from core.helpers.logger import log, log_sensitive
 
 
-def move(src_path, dest_path):
-    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-    shutil.move(src_path, dest_path)
+class ArchiveError(OSError):
+    """Archiving did not complete; the worker did not remove the source.
+
+    ``safe_code`` is the fixed ``last_error`` code recorded in stats.json.
+    """
+
+    safe_code = ARCHIVE_NOT_REMOVED
+
+
+class ArchiveUnavailableError(ArchiveError):
+    """The archive destination failed its preflight; nothing was sent to Sure."""
+
+    safe_code = ARCHIVE_UNAVAILABLE
+
+
+def _make_private_directories(directory: Path) -> None:
+    missing = []
+    while not directory.is_dir():
+        missing.append(directory)
+        if directory == directory.parent:
+            raise OSError("No archive directory ancestor")
+        directory = directory.parent
+    for child in reversed(missing):
+        child.mkdir(mode=0o700, exist_ok=True)
+
+
+def _source_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _sync_archive_directory(directory: Path) -> None:
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def check_archive_destination(dest_path: str | Path) -> None:
+    """Verify private write, no-replace publication and sync before delivery."""
+    directory = Path(dest_path).parent
+    try:
+        _make_private_directories(directory)
+        with tempfile.NamedTemporaryFile(
+            dir=directory, prefix=".sure-archive-"
+        ) as stage:
+            stage.write(b"archive capability probe")
+            stage.flush()
+            os.fsync(stage.fileno())
+            link = Path(f"{stage.name}-link")
+            os.link(stage.name, link)
+            try:
+                _sync_archive_directory(directory)
+            finally:
+                link.unlink()
+    except OSError:
+        raise ArchiveUnavailableError(
+            "Archive destination unavailable; no Sure writes attempted."
+        ) from None
+
+
+def move(src_path: str | Path, dest_path: str | Path) -> Path:
+    """Archive a regular file privately, without overwriting an existing archive.
+
+    Stage on the archive's volume, then publish with a no-replace hard link.
+    If the share cannot provide the required filesystem operations, fail
+    closed rather than exposing a partial archive or removing the input.
+    """
+    source = Path(src_path)
+    requested = Path(dest_path)
+    destination = requested
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(source, flags), "rb") as original:
+            initial = os.fstat(original.fileno())
+            if not stat.S_ISREG(initial.st_mode):
+                raise OSError("Archive source is not a regular file")
+            _make_private_directories(destination.parent)
+            with tempfile.NamedTemporaryFile(
+                dir=destination.parent, prefix=".sure-archive-", delete=False
+            ) as stage:
+                staged = Path(stage.name)
+                try:
+                    shutil.copyfileobj(original, stage)
+                    stage.flush()
+                    os.fsync(stage.fileno())
+                    if _source_identity(
+                        os.fstat(original.fileno())
+                    ) != _source_identity(initial):
+                        raise OSError("Archive source changed while copying")
+                    # Keep the historical name when available. Collisions get
+                    # a non-data-derived suffix, even for identical bytes.
+                    for _ in range(8):
+                        try:
+                            os.link(staged, destination)
+                            break
+                        except FileExistsError:
+                            destination = requested.with_name(
+                                f"{requested.stem}-{uuid4().hex}{requested.suffix}"
+                            )
+                    else:
+                        raise OSError("Could not allocate a unique archive name")
+                finally:
+                    staged.unlink(missing_ok=True)
+
+            # Commit the directory entry before touching the source. On an
+            # error after publication, retain both copies rather than undoing it.
+            _sync_archive_directory(destination.parent)
+            if _source_identity(source.stat(follow_symlinks=False)) != _source_identity(
+                initial
+            ):
+                raise OSError("Archive source changed before removal")
+        source.unlink()
+    except OSError:
+        raise ArchiveError(
+            "Archiving failed; the worker did not remove the input."
+        ) from None
     # File names and archive paths (bank/account names, dates) only go to the
     # sensitive log; the default line carries the opaque file label.
-    log(f"file.archived file={file_label(src_path)}")
-    log_sensitive(f"Moved {src_path} to {dest_path}")
+    log(f"file.archived file={file_label(source)}")
+    log_sensitive(f"Moved {source} to {destination}")
+    return destination
 
 
 DEFAULT_UMASK = 0o077
@@ -105,12 +225,11 @@ def archive_file(
     )
 
     # Defence in depth (lexical check): the archive directory must stay
-    # inside base_dir.
+    # inside base_dir. Directories are created privately by move() /
+    # check_archive_destination().
     base_abs = os.path.abspath(base_dir)
     if os.path.commonpath([base_abs, os.path.abspath(archive_dir)]) != base_abs:
         raise ValueError("Archive path escapes the base directory")
-
-    os.makedirs(archive_dir, exist_ok=True)
 
     if from_date is not None and to_date is not None:
         date_range = f"{from_date.strftime('%d%b%Y')}-{to_date.strftime('%d%b%Y')}"

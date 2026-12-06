@@ -18,6 +18,11 @@ UNMAPPED_ACCOUNT = "unmapped_account"
 PARSE_ERROR = "parse_error"
 SURE_API_ERROR = "sure_api_error"
 INTERNAL_ERROR = "internal_error"
+ARCHIVE_ERROR = "archive_error"
+# Archive destination failed its preflight; nothing was sent to Sure.
+ARCHIVE_UNAVAILABLE = f"{ARCHIVE_ERROR}:unavailable"
+# Archiving failed; the input file was left in place.
+ARCHIVE_NOT_REMOVED = f"{ARCHIVE_ERROR}:not_removed"
 
 
 class SafeError(ValueError):
@@ -49,6 +54,11 @@ def classify_error(error) -> str:
     whose message matches the closed grammar in ``SAFE_ERROR_RE``; otherwise
     only the bare category is returned.
     """
+    # Exceptions may carry a fixed code (e.g. core.helpers.file.ArchiveError).
+    safe_code = getattr(error, "safe_code", None)
+    if is_safe_error_code(safe_code):
+        return safe_code
+
     if isinstance(error, SafeError):
         if error.safe_message:
             code = f"{error.category}: {error.safe_message}"
@@ -102,6 +112,7 @@ SAFE_ERROR_RE = re.compile(
             re.escape(PARSE_ERROR),
             re.escape(SURE_API_ERROR) + r"(?::(?:[0-9]{3}|timeout|connection))?",
             re.escape(INTERNAL_ERROR),
+            re.escape(ARCHIVE_ERROR) + r"(?::(?:unavailable|not_removed))?",
             re.escape(LEGACY_ERROR),
         )
     )
