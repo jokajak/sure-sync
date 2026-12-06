@@ -90,6 +90,14 @@ If the schema does not match, startup fails rather than dropping or stamping
 tables blindly. Correct the schema on a copy first. Roll back by restoring a
 verified backup, not by dropping the baseline tables.
 
+Revision `0002_exact_transaction_amount` converts the transaction log's
+`amount` column from a float (SQLite `REAL`, PostgreSQL `double precision`)
+to exact fixed-point text such as `12.34`. Each legacy value is read as a
+float and rendered with 15 significant digits, which recovers every amount
+Sure can store exactly; trailing zeros already lost in the float (`5.10`
+stored as `5.1`) cannot be restored. Its downgrade converts back to a float
+and is only meant for rolling back a release.
+
 Pointing an existing installation at PostgreSQL does not transfer its
 SQLite data. Keep the old file and perform any cross-engine migration as an
 explicit separate task. Default upstream image tags may not include these
