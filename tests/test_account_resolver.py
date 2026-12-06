@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from core.services.account_resolver import (
@@ -13,7 +15,9 @@ from core.services.account_resolver import (
 
 @pytest.mark.parametrize("account_id", ["0012", "aBc:0012", " value ", "0"])
 def test_opaque_account_and_routing_ids_are_compared_exactly(account_id):
-    source = SourceAccount(account_id, "0001")
+    source = SourceAccount(
+        account_id, "0001", account_kind="bank", account_type="CHECKING"
+    )
     bindings = [
         AccountBinding(SourceAccount(account_id, "1"), "other"),
         AccountBinding(source, "target"),
@@ -33,11 +37,11 @@ def test_partial_or_changed_account_id_is_not_used(different):
 
 @pytest.mark.parametrize("bank_id", [None, "", " \t"])
 def test_card_without_routing_uses_full_fi_pair_never_account_id_alone(bank_id):
-    source = SourceAccount("0012", bank_id, "ORG-A", "FID")
+    source = SourceAccount("0012", bank_id, "ORG-A", "FID", account_kind="credit_card")
     bindings = [
         AccountBinding(SourceAccount("0012", None, "ORG-B", "FID"), "foreign"),
         AccountBinding(SourceAccount("0012", ""), "legacy-unscoped"),
-        AccountBinding(SourceAccount("0012", None, "ORG-A", "FID"), "target"),
+        AccountBinding(replace(source, bank_id=None), "target"),
     ]
     assert resolve_account(source, bindings) == AccountResolution(
         Reason.MATCHED, "target"
@@ -124,7 +128,7 @@ def test_csv_explicit_selection_requires_a_known_target():
 
 
 def test_explicit_selection_cannot_silently_override_an_existing_mapping():
-    source = SourceAccount("0012", "0001")
+    source = SourceAccount("0012", "0001", account_kind="bank", account_type="CHECKING")
     mapping = AccountBinding(source, "mapped")
     assert resolve_account(
         source,
@@ -138,10 +142,125 @@ def test_explicit_selection_cannot_silently_override_an_existing_mapping():
 
 
 def test_source_and_target_ids_do_not_appear_in_repr():
-    source = SourceAccount("synthetic-private-account", "synthetic-private-bank")
+    source = SourceAccount(
+        "synthetic-private-account",
+        "synthetic-private-bank",
+        account_kind="bank",
+        account_type="CHECKING",
+        branch_id="synthetic-private-branch",
+        account_key="synthetic-private-key",
+    )
     binding = AccountBinding(source, "synthetic-private-target")
     resolution = resolve_account(source, [binding])
     assert all(
         "synthetic-private" not in repr(value)
         for value in (source, binding, resolution)
     )
+
+
+def _bank_source(**kwargs):
+    return replace(
+        SourceAccount("0012", "0001", account_kind="bank", account_type="CHECKING"),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"account_kind": "credit_card"},
+        {"account_type": "SAVINGS"},
+        {"branch_id": "9"},
+        {"account_key": "7"},
+    ],
+)
+def test_contradictory_qualifiers_distinguish_other_accounts(changes):
+    source = _bank_source(branch_id="09", account_key="07")
+    distinct = AccountBinding(replace(source, **changes), "other")
+    matching = AccountBinding(source, "target")
+    for bindings in ([distinct, matching], [matching, distinct]):
+        assert resolve_account(source, bindings) == AccountResolution(
+            Reason.MATCHED, "target"
+        )
+    assert resolve_account(source, [distinct]) == AccountResolution(
+        Reason.CONFLICTING_QUALIFIER
+    )
+    assert resolve_account(
+        source,
+        [distinct],
+        explicit_sure_account_id="other",
+        available_sure_account_ids={"other"},
+    ) == AccountResolution(Reason.CONFLICTING_QUALIFIER)
+
+
+@pytest.mark.parametrize(
+    "field", ["account_kind", "account_type", "branch_id", "account_key"]
+)
+@pytest.mark.parametrize("missing_from_source", [True, False])
+def test_missing_qualifier_cannot_downgrade_match(field, missing_from_source):
+    complete = _bank_source(branch_id="09", account_key="07")
+    partial = replace(complete, **{field: None})
+    source, stored = (partial, complete) if missing_from_source else (complete, partial)
+    binding = AccountBinding(stored, "target")
+    assert resolve_account(source, [binding]) == AccountResolution(
+        Reason.UNCONFIRMED_QUALIFIERS
+    )
+    assert resolve_account(
+        source,
+        [binding],
+        explicit_sure_account_id="target",
+        available_sure_account_ids={"target"},
+    ) == AccountResolution(Reason.UNCONFIRMED_QUALIFIERS)
+
+
+def test_qualified_bank_needs_type_but_not_branch_or_key_universally():
+    complete = _bank_source()
+    incomplete = replace(complete, account_type="")
+    assert resolve_account(
+        complete, [AccountBinding(complete, "target")]
+    ) == AccountResolution(Reason.MATCHED, "target")
+    assert resolve_account(
+        incomplete, [AccountBinding(incomplete, "target")]
+    ) == AccountResolution(Reason.UNCONFIRMED_QUALIFIERS)
+
+
+def test_legacy_binding_requires_manual_attestation_for_the_same_target():
+    source = _bank_source()
+    legacy = AccountBinding(SourceAccount("0012", "0001"), "legacy")
+    assert resolve_account(source, [legacy]) == AccountResolution(
+        Reason.LEGACY_ATTESTATION_REQUIRED
+    )
+    assert resolve_account(
+        source,
+        [legacy],
+        explicit_sure_account_id="legacy",
+        available_sure_account_ids={"legacy"},
+    ) == AccountResolution(Reason.EXPLICIT, "legacy")
+    matching = AccountBinding(source, "current")
+    assert resolve_account(source, [legacy, matching]) == AccountResolution(
+        Reason.DUPLICATE_MAPPING
+    )
+
+
+def test_missing_source_branch_cannot_pick_arbitrarily_between_qualified_mappings():
+    source = _bank_source()
+    choices = [
+        AccountBinding(replace(source, branch_id="01"), "east"),
+        AccountBinding(replace(source, branch_id="02"), "west"),
+    ]
+    assert resolve_account(source, choices) == AccountResolution(
+        Reason.DUPLICATE_MAPPING
+    )
+
+
+def test_legacy_attestation_cannot_downgrade_contradictory_qualified_mapping():
+    source = _bank_source()
+    legacy = AccountBinding(SourceAccount("0012", "0001"), "legacy")
+    savings = AccountBinding(replace(source, account_type="SAVINGS"), "other")
+    for bindings in ([legacy, savings], [savings, legacy]):
+        assert resolve_account(
+            source,
+            bindings,
+            explicit_sure_account_id="legacy",
+            available_sure_account_ids={"legacy"},
+        ) == AccountResolution(Reason.CONFLICTING_QUALIFIER)

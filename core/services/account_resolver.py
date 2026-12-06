@@ -19,6 +19,23 @@ class SourceAccount:
     bank_id: str | None = field(default=None, repr=False)
     institution_org: str | None = field(default=None, repr=False)
     institution_fid: str | None = field(default=None, repr=False)
+    # Adapter tokens for BANKACCTFROM / CCACCTFROM; no inferred kind.
+    account_kind: str | None = field(default=None, repr=False)
+    account_type: str | None = field(default=None, repr=False)
+    branch_id: str | None = field(default=None, repr=False)
+    account_key: str | None = field(default=None, repr=False)
+
+    @property
+    def _qualifiers(self) -> tuple[str | None, ...]:
+        return tuple(
+            value if _present(value) else None
+            for value in (
+                self.account_kind,
+                self.account_type,
+                self.branch_id,
+                self.account_key,
+            )
+        )
 
     @property
     def _fi(self) -> tuple[str, str] | None:
@@ -51,6 +68,9 @@ class AccountResolutionReason(StrEnum):
     NO_MAPPING = "no_mapping"
     DUPLICATE_MAPPING = "duplicate_mapping"
     CONFLICTING_INSTITUTION = "conflicting_institution"
+    CONFLICTING_QUALIFIER = "conflicting_qualifier"
+    UNCONFIRMED_QUALIFIERS = "unconfirmed_qualifiers"
+    LEGACY_ATTESTATION_REQUIRED = "legacy_attestation_required"
     UNKNOWN_TARGET = "unknown_target"
     EXPLICIT_CONFLICT = "explicit_conflict"
 
@@ -76,6 +96,29 @@ def _compare_institutions(
     )
 
 
+def _compare_qualifiers(
+    source: SourceAccount, binding: SourceAccount
+) -> AccountResolutionReason:
+    reason = AccountResolutionReason
+    observed = source._qualifiers
+    stored = binding._qualifiers
+    if not any(stored):
+        return reason.LEGACY_ATTESTATION_REQUIRED
+    if any(
+        left is not None and right is not None and left != right
+        for left, right in zip(observed, stored, strict=True)
+    ):
+        return reason.CONFLICTING_QUALIFIER
+    kind, account_type, *_ = stored
+    if (
+        observed != stored
+        or kind not in {"bank", "credit_card"}
+        or (kind == "bank" and account_type is None)
+    ):
+        return reason.UNCONFIRMED_QUALIFIERS
+    return reason.MATCHED
+
+
 def resolve_account(
     source: SourceAccount,
     bindings: Iterable[AccountBinding],
@@ -87,36 +130,50 @@ def resolve_account(
 
     An explicit target must come from a trusted operator selection (not from
     file contents) and from a caller-supplied list of available targets.
-    An explicit target cannot override ambiguous or contradictory mappings.
+    An explicit target cannot override ambiguous or contradictory mappings or
+    supply missing evidence for a qualified binding. For an unqualified legacy
+    binding, the caller must independently verify the complete source identity
+    against the target before supplying an explicit selection.
     A supplied available-target list also validates automatic matches.
     """
     reason = AccountResolutionReason
-    matches: list[AccountBinding] = []
+    matches: list[tuple[AccountBinding, AccountResolutionReason]] = []
     if not _present(source.account_id):
         unresolved_reason = reason.MISSING_ACCOUNT_ID
     elif not source._has_institution:
         unresolved_reason = reason.MISSING_INSTITUTION
     else:
         unresolved_reason = reason.NO_MAPPING
-        conflicting = False
+        institution_conflict = False
+        qualifier_conflict = False
         for binding in bindings:
             if source.account_id != binding.source.account_id:
                 continue
             matches_scope, conflicts_scope = _compare_institutions(
                 source, binding.source
             )
-            if matches_scope:
-                matches.append(binding)
-                conflicting |= conflicts_scope
+            if not matches_scope:
+                continue
+            institution_conflict |= conflicts_scope
+            qualifier_reason = _compare_qualifiers(source, binding.source)
+            if qualifier_reason == reason.CONFLICTING_QUALIFIER:
+                qualifier_conflict = True
+            else:
+                matches.append((binding, qualifier_reason))
         # Count mapping rows, not distinct targets: duplicates are malformed
         # configuration even when they currently point to the same account.
         if len(matches) > 1:
             return AccountResolution(reason.DUPLICATE_MAPPING)
-        if conflicting:
+        if institution_conflict:
             return AccountResolution(reason.CONFLICTING_INSTITUTION)
+        if qualifier_conflict and (not matches or matches[0][1] != reason.MATCHED):
+            # A weaker simultaneous candidate cannot override contrary evidence.
+            return AccountResolution(reason.CONFLICTING_QUALIFIER)
+        if matches and matches[0][1] == reason.UNCONFIRMED_QUALIFIERS:
+            return AccountResolution(reason.UNCONFIRMED_QUALIFIERS)
 
     if explicit_sure_account_id is not None:
-        if matches and matches[0].sure_account_id != explicit_sure_account_id:
+        if matches and matches[0][0].sure_account_id != explicit_sure_account_id:
             return AccountResolution(reason.EXPLICIT_CONFLICT)
         if (
             not _present(explicit_sure_account_id)
@@ -128,7 +185,10 @@ def resolve_account(
 
     if not matches:
         return AccountResolution(unresolved_reason)
-    target = matches[0].sure_account_id
+    binding, qualifier_reason = matches[0]
+    if qualifier_reason != reason.MATCHED:
+        return AccountResolution(qualifier_reason)
+    target = binding.sure_account_id
     if not _present(target) or (
         available_sure_account_ids is not None
         and target not in available_sure_account_ids
