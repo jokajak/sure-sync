@@ -11,6 +11,14 @@ os.environ.setdefault("DATA_PATH", _TMP)
 os.environ.pop("DASHBOARD_USERNAME", None)
 os.environ.pop("DASHBOARD_PASSWORD", None)
 
+# core.config may already have been imported by an earlier test module with
+# these unset; it captures env at import, so patch its attributes as well.
+import core.config  # noqa: E402
+
+for _name in ("API_URL", "API_KEY"):
+    if not getattr(core.config, _name):
+        setattr(core.config, _name, os.environ[_name])
+
 _saved_umask = os.umask(0o022)
 
 import pytest  # noqa: E402
