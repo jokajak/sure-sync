@@ -1,4 +1,5 @@
 from collections import defaultdict
+from datetime import date, datetime
 
 from bs4 import Tag
 from ofxparse import OfxParser as LibraryOfxParser
@@ -44,6 +45,12 @@ class OfxStatementReader(LibraryOfxParser):
         return transaction
 
 
+def _calendar_date(value):
+    if isinstance(value, datetime):
+        return value.date()
+    return value if type(value) is date else None
+
+
 def source_metadata(account, transaction, statement_number, row_number, signon):
     statement = account.statement
     institution = getattr(account, "institution", None)
@@ -59,6 +66,8 @@ def source_metadata(account, transaction, statement_number, row_number, signon):
     else:
         status = "unique"
 
+    # Source evidence can contain financial details. Never log it or pass
+    # it to Sure; persistence requires a separately reviewed private schema.
     return {
         "statement_number": statement_number,
         "row_number": row_number,
@@ -69,13 +78,17 @@ def source_metadata(account, transaction, statement_number, row_number, signon):
         "account_id": account.account_id or None,
         "currency": (getattr(statement, "currency", "") or "").upper() or None,
         "posted_at": transaction.date,
+        "posted_on": _calendar_date(transaction.date),
         "user_at": getattr(transaction, "user_date", None),
         "raw_memo": transaction.memo,
         "raw_payee": getattr(transaction, "payee", None),
         "declared_start": getattr(statement, "start_date", None) or None,
         "declared_end": getattr(statement, "end_date", None) or None,
+        "declared_start_on": _calendar_date(getattr(statement, "start_date", None)),
+        "declared_end_on": _calendar_date(getattr(statement, "end_date", None)),
         "ledger_balance": getattr(statement, "balance", None),
         "ledger_balance_at": getattr(statement, "balance_date", None),
+        "ledger_balance_on": _calendar_date(getattr(statement, "balance_date", None)),
         "raw_fitid": raw_fitid,
         "ambiguous_fitids": ambiguous_fitids,
         "fitid": candidate,

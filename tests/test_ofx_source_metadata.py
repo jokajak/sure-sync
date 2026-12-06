@@ -1,6 +1,8 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from ofxparse import OfxParserException
@@ -11,12 +13,12 @@ FIXTURE = Path(__file__).parent / "fixtures/qfx/legacy-bank.qfx"
 @pytest.fixture
 def parse_bank(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "worker"))
-    from parsers.parser import Parser
+    from parsers.ofx_parser import OfxParser
 
     def parse(edit):
         statement = tmp_path / "synthetic.OFX"
         statement.write_bytes(edit(FIXTURE.read_bytes()))
-        return Parser().parse(statement)
+        return OfxParser().parse(statement, allow_missing_fitid_for_inspection=True)
 
     return parse
 
@@ -60,6 +62,10 @@ def test_preserves_account_scoped_evidence_and_declared_dates(parse_bank):
     assert source["declared_end"] == datetime(2026, 3, 31)
     assert source["ledger_balance"] == Decimal("0.00")
     assert source["ledger_balance_at"] == datetime(2026, 3, 31)
+    assert source["posted_on"] == date(2026, 3, 15)
+    assert source["declared_start_on"] == date(2026, 3, 1)
+    assert source["declared_end_on"] == date(2026, 3, 31)
+    assert source["ledger_balance_on"] == date(2026, 3, 31)
     assert source["raw_memo"] == "Synthetic bank debit"
     assert source["raw_payee"] == "Test Merchant"
     # Do not change the existing application-facing currency behavior.
@@ -165,3 +171,52 @@ def test_missing_id_does_not_allow_malformed_amount(parse_bank):
                 b"-90071992547409.1234", b"not a number"
             ),
         )
+
+
+@pytest.mark.parametrize("replacement", [b"", b"<FITID> </FITID>\n", b"<FITID>\n"])
+def test_worker_rejects_whole_statement_before_sure_lookup_or_write(
+    monkeypatch, tmp_path, replacement
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "worker"))
+    from parsers.parser import Parser
+    from processors import ofx_processor
+
+    source = FIXTURE.read_bytes()
+    row_start = source.index(b"<STMTTRN>")
+    row_end = source.index(b"</BANKTRANLIST>")
+    bad_row = source[row_start:row_end].replace(
+        b"<FITID>synthetic-bank-001\n", replacement
+    )
+    path = tmp_path / "synthetic.ofx"
+    # Include a valid row before the rejected one: neither is delivered.
+    payload = source[:row_end] + bad_row + source[row_end:]
+    path.write_bytes(payload)
+    monkeypatch.setattr(ofx_processor, "FAILED_DIR", str(tmp_path / "failed"))
+    monkeypatch.setattr(ofx_processor, "PROCESSED_DIR", str(tmp_path / "processed"))
+    monkeypatch.setattr(ofx_processor, "DATA_PATH", str(tmp_path))
+    local_write = Mock()
+    monkeypatch.setattr(ofx_processor, "create_transaction", local_write)
+    monkeypatch.setattr(ofx_processor, "upsert_account_sync", local_write)
+    sure = Mock()
+    stats = Mock()
+    mapping = SimpleNamespace(
+        id=1,
+        account_name="Test account",
+        bank_name="Test bank",
+        sure_account_id="test-account",
+    )
+    processor = ofx_processor.OFXProcessor(
+        Parser(), sure, {"123456780:000001234": mapping}, stats
+    )
+    processor.process(path)
+
+    assert not sure.mock_calls
+    assert not local_write.mock_calls
+    assert not path.exists()
+    (failed,) = (tmp_path / "failed").rglob("*.ofx")
+    assert failed.read_bytes() == payload
+    stats.on_failure.assert_called_once()
+    error = stats.on_failure.call_args.args[1]
+    assert isinstance(error, OfxParserException)
+    assert str(error) == "Missing or empty FITID"
+    stats.on_success.assert_not_called()

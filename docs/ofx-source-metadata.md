@@ -2,7 +2,15 @@
 
 Each parsed bank or credit-card row includes a `source` object alongside the
 existing fields consumed by the worker. The data is local to the parser result;
-the worker does not save the source object or send it to Sure yet.
+the worker does not save or log the source object or send it to Sure.
+
+The default parser used by the worker still rejects an entire statement before
+any Sure lookup or write if a row has no FITID or a blank FITID. Only callers
+using the explicit `OfxParser.parse(..., allow_missing_fitid_for_inspection=True)`
+option can inspect those rows; never feed inspection results to automatic
+delivery. Existing nonblank placeholders remain diagnostic-only in this
+change: it does not alter their legacy delivery behavior. A future review
+flow can decide disposition without losing the source evidence.
 
 - `bank_id`, `institution_org`, `institution_fid`, `intu_bid` and
   `account_id` preserve the supplied account identifiers. Missing identifiers
@@ -17,6 +25,10 @@ the worker does not save the source object or send it to Sure yet.
   present, they are not proof of complete or unfiltered coverage.
 - `ledger_balance` and `ledger_balance_at` report the closing ledger balance
   and date when provided, including an explicit zero balance.
+- `posted_on`, `declared_start_on`, `declared_end_on` and `ledger_balance_on`
+  are calendar-date projections of the corresponding parsed timestamps (or
+  absent when no date is known). Use these rather than the timestamps for
+  date-only balance and coverage checks.
 
 Use `source.fitid` rather than the legacy top-level `transaction_id` when
 considering an identifier. A non-null value is only a candidate, not a

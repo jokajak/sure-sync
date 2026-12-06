@@ -1,6 +1,7 @@
 from codecs import BOM_UTF8
 from io import BytesIO
 
+from ofxparse import OfxParserException
 from parsers.ofx_source import (
     OfxStatementReader,
     flag_duplicate_references,
@@ -9,7 +10,7 @@ from parsers.ofx_source import (
 
 
 class OfxParser:
-    def parse(self, file_path):
+    def parse(self, file_path, *, allow_missing_fitid_for_inspection=False):
         # Let ofxparse decode legacy SGML statements using their own headers
         # rather than decoding through the host system's default text codec.
         with open(file_path, "rb") as f:
@@ -28,6 +29,13 @@ class OfxParser:
             for row_number, transaction in enumerate(
                 account.statement.transactions, start=1
             ):
+                # Do not let inspection of previously rejected rows make
+                # them eligible for the legacy worker's automatic delivery.
+                if (
+                    not allow_missing_fitid_for_inspection
+                    and not (transaction.id or "").strip()
+                ):
+                    raise OfxParserException("Missing or empty FITID")
                 data.append(
                     {
                         "bank_id": account.routing_number,
