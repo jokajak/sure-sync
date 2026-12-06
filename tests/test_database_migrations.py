@@ -1,15 +1,13 @@
 import os
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from pathlib import Path
 
 import pytest
 from sqlalchemy import inspect, text
-from sqlmodel import Session, SQLModel, create_engine
 
 from core.db import database_url, get_engine, init_db
 from core.models.account import Account
-from core.models.account_sync import AccountSync
-from core.models.transaction_db import Transaction
 from core.services.account_service import create_account, get_accounts
 
 
@@ -25,26 +23,10 @@ def account():
 def test_legacy_sqlite_preserves_rows_on_repeated_startup(monkeypatch, tmp_path):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv("DATA_PATH", str(tmp_path))
-    legacy_engine = create_engine(f"sqlite:///{tmp_path / 'sure-sync.db'}")
-    SQLModel.metadata.create_all(legacy_engine)
-    fixture_date = datetime(2024, 1, 1)
-    with Session(legacy_engine) as session:
-        mapping = account()
-        session.add(mapping)
-        session.flush()
-        session.add(AccountSync(account_id=mapping.id, last_synced_at=fixture_date))
-        session.add(
-            Transaction(
-                account_id=mapping.id,
-                date="2024-01-01",
-                amount=12.34,
-                currency="USD",
-                nature="expense",
-                description="Synthetic purchase",
-            )
-        )
-        session.commit()
-    legacy_engine.dispose()
+    fixture = Path(__file__).with_name("fixtures") / "database_legacy.sql"
+    with sqlite3.connect(tmp_path / "sure-sync.db") as legacy_connection:
+        legacy_connection.executescript(fixture.read_text(encoding="utf-8"))
+    legacy_connection.close()
 
     init_db()
     init_db()

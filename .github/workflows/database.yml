@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
         env:
           POSTGRES_DB: sure_sync_test
           POSTGRES_USER: sure_sync_test
@@ -20,7 +20,7 @@ jobs:
         ports:
           - 5432/tcp
         options: >-
-          --health-cmd 'pg_isready -U sure_sync_test -d sure_sync_test'
+          --health-cmd "pg_isready -h 127.0.0.1 -U sure_sync_test -d sure_sync_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
