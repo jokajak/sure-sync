@@ -119,6 +119,14 @@ came from Sure: `Content-Type: application/json`, and a JSON object whose
 `error` is the code Sure renders for that status. An intermediary's page with
 the same status is `ambiguous`.
 
+**Deployment requirement.** This classification trusts that a response with
+Sure's error signature really came from Sure for *this* request. The
+configured origin, and any proxy, gateway or load balancer in front of it,
+must pass Sure's responses through unchanged. It must never rewrite or
+synthesise a forwarded POST's response into one of these 401/403/422
+signatures, for example after an upstream timeout. A deployment that does so
+breaks the no-write evidence, and must not use this client.
+
 | status | `error`              | evidence (`app/controllers/api/v1/`) |
 |--------|----------------------|--------------------------------------|
 | 401    | `unauthorized`       | before_action `authenticate_request!` (`base_controller.rb` 50, 78–82, 135–146, 199–202). A `DoorkeeperError` raised inside `create` hits its catch-all instead (a 500). |
@@ -243,6 +251,16 @@ amount, account, `external_id`, response bodies and URLs go to
   `external_id`, so this contract cannot deduplicate them. Bootstrapping them
   belongs to #5 and #6. Until then the worker keeps the content-based
   `exists()` check.
-- **Older servers.** On a server without the contract, `create_idempotent` and
-  `deliver_with_retry` refuse to send anything. Callers should fall back to
-  the legacy path or stop.
+- **Older servers: stop and reconcile; never fall back automatically.** On a
+  server without the contract, `create_idempotent` and `deliver_with_retry`
+  refuse to send anything (`sure_idempotency_unsupported:probe`). The default
+  for callers is to stop and reconcile, not to switch to the legacy `create()`
+  path:
+  - A probe can be revoked *after* a keyed write: a server that ignored the
+    key may already have created the entry (`review:sure_idempotency_unsupported`).
+    Falling back then would create a duplicate.
+  - Never use the legacy path for a row once a keyed attempt may have reached
+    Sure: any outcome other than a local refusal before sending, including
+    `ambiguous` and `review`.
+  - An explicit legacy path is only for rows independently known never to
+    have been sent, and only when an operator chooses it.
