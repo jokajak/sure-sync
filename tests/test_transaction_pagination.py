@@ -1,9 +1,12 @@
+import os
+import uuid
 from datetime import datetime, timedelta
 from importlib import import_module
 
 import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, make_url, text
 from sqlmodel import Session
 
 from core.db import get_engine
@@ -170,3 +173,60 @@ def test_dashboard_paginates_server_side_preserves_exact_text_and_auth(client):
     assert older_dom.select_one("#uploads-older") is None
     reset = client.get(older_dom.select_one("#uploads-newest")["href"], auth=AUTH)
     assert "&lt;synthetic newest success&gt;" in reset.text
+
+
+def test_postgres_keysets_ties_in_both_directions_and_offset_bounds(monkeypatch):
+    postgres_url = os.getenv("SURE_SYNC_TEST_POSTGRES_URL")
+    if not postgres_url:
+        pytest.skip("requires a disposable PostgreSQL test database")
+
+    schema = f"pag_{uuid.uuid4().hex[:12]}"
+    admin = create_engine(postgres_url)
+    with admin.begin() as connection:
+        connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+    url = make_url(postgres_url).update_query_dict(
+        {"options": f"-csearch_path={schema}"}
+    )
+    monkeypatch.setenv("DATABASE_URL", url.render_as_string(hide_password=False))
+    monkeypatch.setenv("PGTZ", "America/New_York")
+    monkeypatch.setenv("DASHBOARD_USERNAME", AUTH[0])
+    monkeypatch.setenv("DASHBOARD_PASSWORD", AUTH[1])
+    web = import_module("web.app")
+    monkeypatch.setattr(web, "api_client", StubSure())
+
+    try:
+        with TestClient(web.app) as pg_client:
+            with get_engine().connect() as connection:
+                assert connection.scalar(text("SELECT current_schema()")) == schema
+                assert connection.scalar(text("SHOW TimeZone")) == "America/New_York"
+            add_row("excluded lower", created_at=NOW - timedelta(seconds=1))
+            first = add_row("same time one")
+            second = add_row("same time two")
+            last = add_row("included upper", created_at=NOW + timedelta(microseconds=1))
+            add_row("excluded upper", created_at=NOW + timedelta(microseconds=2))
+            for order, expected in (
+                ("oldest", [first, second, last]),
+                ("newest", [last, second, first]),
+            ):
+                params = {
+                    "limit": 1,
+                    "order": order,
+                    "start_date": "2026-12-06T02:59:59-05:00",
+                    "end_date": "2026-12-06T03:00:00.000001-05:00",
+                }
+                for i, row_id in enumerate(expected):
+                    result = pg_client.get(
+                        "/api/transactions", params=params, auth=AUTH
+                    )
+                    assert result.status_code == 200
+                    assert [row["id"] for row in result.json()] == [row_id]
+                    assert result.json()[0]["amount"] == EXACT
+                    if i < len(expected) - 1:
+                        params["cursor"] = result.headers["x-next-cursor"]
+                    else:
+                        assert "x-next-cursor" not in result.headers
+    finally:
+        get_engine().dispose()
+        with admin.begin() as connection:
+            connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        admin.dispose()
