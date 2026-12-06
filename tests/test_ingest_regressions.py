@@ -76,7 +76,8 @@ def ingest(monkeypatch, tmp_path):
     consume.mkdir()
     data = tmp_path / "data"
     database_path = data / "sure-sync.db"
-    engine = create_engine(f"sqlite:///{database_path}")
+    database_url = f"sqlite:///{database_path}"
+    monkeypatch.setenv("DATABASE_URL", database_url)
     settings = {
         "API_KEY": API_KEY,
         "API_URL": API_URL,
@@ -88,9 +89,15 @@ def ingest(monkeypatch, tmp_path):
     for name, value in settings.items():
         monkeypatch.setenv(name, value)
         monkeypatch.setattr(config, name, value)
-    monkeypatch.setattr(db, "DB_PATH", str(database_path))
-    for module in (db, account_service, transaction_service):
-        monkeypatch.setattr(module, "engine", engine)
+    # The migration-capable DB resolves the engine from DATABASE_URL. On
+    # pre-migration releases, the engine and path are captured at import time.
+    if hasattr(db, "get_engine"):
+        engine = db.get_engine()
+    else:
+        engine = create_engine(database_url)
+        monkeypatch.setattr(db, "DB_PATH", str(database_path))
+        for module in (db, account_service, transaction_service):
+            monkeypatch.setattr(module, "engine", engine)
     monkeypatch.chdir(ROOT)
     monkeypatch.syspath_prepend(str(ROOT / "worker"))
     processor = import_module("processors.ofx_processor")
@@ -134,10 +141,11 @@ def ingest(monkeypatch, tmp_path):
     monkeypatch.setattr("watchdog.observers.polling.PollingObserver", OneShotObserver)
     monkeypatch.setattr(time, "sleep", sleep)
 
-    with TestClient(web.app) as client:
-        yield consume, data, sure, client
-
-    engine.dispose()
+    try:
+        with TestClient(web.app) as client:
+            yield consume, data, sure, client
+    finally:
+        engine.dispose()
 
 
 def statement(path, *entries):
