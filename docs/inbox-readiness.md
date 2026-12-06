@@ -29,16 +29,40 @@ regression tests.
 
 ## Quarantine of statements that never become ready
 
-A deferred file that stays unchanged (same inode, size and timestamps) for
-`INTAKE_QUARANTINE_SECONDS` (default `600`) is moved to `failed/`, the same
-folder and `Failed <timestamp> <name>` naming the processor uses for parse
-errors, with a random suffix if that name is taken. Typical causes are a
-truncated download that stopped changing, or junk or NUL bytes after
-`</OFX>`. The worker logs `intake.quarantined file=<label>
-error=intake_incomplete` and the dashboard counts it as a failed file with
-that error code. A quarantined file is never parsed and nothing is sent to
-Sure. Set `INTAKE_QUARANTINE_SECONDS=0` (or a negative value) to keep such
-files in the inbox indefinitely.
+By default (`INTAKE_QUARANTINE_SECONDS` unset or `0`) the worker only
+reports statements that never become ready: they stay in the inbox, are
+counted in the dashboard's `deferred` stat and are logged with the
+`intake.deferred file=<label>` line above. Nothing is moved. Unset, blank,
+non-numeric, non-finite, zero and negative values all mean `0`.
+
+Automatic quarantine is opt-in. Set a positive `INTAKE_QUARANTINE_SECONDS`
+**only if every producer writing into the inbox finishes writing, closes
+the file, and then publishes it with an atomic rename into the inbox, and
+never modifies or replaces a path once it is published.** Do not enable it
+for producers that write directly to the final `.ofx`/`.qfx` name (browser
+downloads straight into the inbox, sync clients, scanners or scripts that
+open the final name and append).
+
+Why: the worker cannot tell a truncated file from one that is still being
+written. An unchanged inode, size and timestamps prove neither that the
+writer has closed the file nor that nobody else owns it. A producer writing
+to the final name can keep the file open, pause for longer than the quiet
+period (a slow network, a suspended laptop, a stalled export) and then
+resume. With quarantine enabled the worker would, during that pause, copy
+the partial file to `failed/` and remove the inbox name; the bytes the
+producer writes after resuming go to an unlinked file and are lost. The
+identity check described below narrows this window but cannot close it:
+the writer can resume between the worker's final check and its unlink.
+
+With a positive value, a deferred file that stays unchanged (same inode,
+size and timestamps) for `INTAKE_QUARANTINE_SECONDS` is moved to
+`failed/`, the same folder and `Failed <timestamp> <name>` naming the
+processor uses for parse errors, with a random suffix if that name is
+taken. Typical causes are a truncated download that stopped changing, or
+junk or NUL bytes after `</OFX>`. The worker logs `intake.quarantined
+file=<label> error=intake_incomplete` and the dashboard counts it as a
+failed file with that error code. A quarantined file is never parsed and
+nothing is sent to Sure.
 
 The move reuses the archive helper: it opens the file without following
 symlinks, copies it into a private staging file next to the destination and
@@ -49,8 +73,10 @@ changed or swapped just before the move, it is not quarantined: it is
 observed again and its quiet period restarts.
 
 A stuck file produces no filesystem events, so the worker's main loop calls
-a sweep of deferred files about every `INTAKE_QUARANTINE_SECONDS / 10`
-seconds (at least 1, at most 30). For an unchanged file a sweep costs one
+a sweep of deferred files every 30 seconds, or about every
+`INTAKE_QUARANTINE_SECONDS / 10` seconds (at least 1) when quarantine is
+enabled. The sweep runs in both modes: with quarantine off it only notices
+deferred files that changed and re-checks them. For an unchanged file a sweep costs one
 `lstat`; only a file whose signature changed is observed again with the
 full stability policy, like a modify event.
 

@@ -1,9 +1,9 @@
 import os
-import time
 
 from handlers.ofx_handler import OFXHandler
 from parsers.parser import Parser
 from processors.ofx_processor import OFXProcessor
+from watch_loop import run_watch_loop
 from watchdog.observers.polling import PollingObserver as Observer
 
 from core.clients.api_client import ApiClient
@@ -104,16 +104,8 @@ log(f"Watching directory: {CONSUME_PATH}")
 try:
     # Subscribe before scanning so new arrivals are not missed in between.
     handler.process_existing_files(CONSUME_PATH)
-    next_sweep = time.monotonic() + handler.sweep_interval_seconds
-    while True:
-        time.sleep(1)
-        # Stuck statements produce no events: re-check them periodically.
-        if time.monotonic() >= next_sweep:
-            try:
-                handler.sweep_deferred()
-            except Exception as error:
-                log(f"intake.sweep_failed error={type(error).__name__}")
-            next_sweep = time.monotonic() + handler.sweep_interval_seconds
+    # Stuck statements produce no events: the loop re-checks them periodically.
+    run_watch_loop(handler)
 
 except KeyboardInterrupt:
     pass

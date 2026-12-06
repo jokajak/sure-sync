@@ -64,12 +64,13 @@ def setup(tmp_path, clock, handler_module, frozen_archive_time):
     stats = AppStats()
     handled = []
 
-    def make(quarantine_seconds=QUIET, **kwargs):
+    def make(**kwargs):
+        # No quarantine_seconds unless a test passes one: the handler default
+        # (report-only) applies, as it does for the worker by default.
         return handler_module.OFXHandler(
             handled.append,
             inbox,
             failed_dir=str(failed),
-            quarantine_seconds=quarantine_seconds,
             stats=stats,
             stats_path=str(stats_path),
             **kwargs,
@@ -97,11 +98,11 @@ def test_deferred_log_carries_label_not_name(setup, capsys):
     assert "Jane Doe" not in out.out + out.err
 
 
-def test_stuck_file_moves_to_failed_after_quiet_period(setup, clock, capsys):
+def test_opt_in_quarantine_moves_stuck_file_without_processing_it(setup, clock, capsys):
     inbox, failed, stats, stats_path, handled, make = setup
     path = inbox / "private-export.ofx"
     path.write_bytes(STUCK)
-    handler = make()
+    handler = make(quarantine_seconds=QUIET)
     # A previous failure already holds the historical archive name.
     occupied = Path(file_helpers.archive_file(str(failed), None, None, path.name))
     occupied.parent.mkdir(parents=True)
@@ -118,6 +119,7 @@ def test_stuck_file_moves_to_failed_after_quiet_period(setup, clock, capsys):
     clock.now += 2
     handler.sweep_deferred()
 
+    # Quarantine never calls process_file, so nothing is parsed or sent.
     assert handled == []
     assert not path.exists()
     assert occupied.read_bytes() == b"earlier"
@@ -145,11 +147,11 @@ def test_stuck_file_moves_to_failed_after_quiet_period(setup, clock, capsys):
     assert handled == []
 
 
-def test_file_that_changes_before_deadline_is_not_quarantined(setup, clock):
+def test_opt_in_quarantine_restarts_quiet_period_on_change(setup, clock):
     inbox, failed, _, _, handled, make = setup
     path = inbox / "slow.ofx"
     path.write_bytes(STUCK)
-    handler = make()
+    handler = make(quarantine_seconds=QUIET)
     handler.process_existing_files(inbox)
 
     clock.now += QUIET / 2
@@ -167,21 +169,30 @@ def test_file_that_changes_before_deadline_is_not_quarantined(setup, clock):
     handler.sweep_deferred()
     assert not path.exists()
     assert len(failed_files(failed)) == 1
+    assert handled == []  # quarantined, never handed to process_file
 
 
-def test_changed_file_that_became_ready_is_processed_not_quarantined(setup, clock):
+@pytest.mark.parametrize("quarantine_seconds", [None, QUIET])
+def test_sweep_processes_changed_statement_that_became_ready(
+    setup, clock, quarantine_seconds
+):
     inbox, failed, _, _, handled, make = setup
     path = inbox / "finished-late.ofx"
     path.write_bytes(STUCK)
-    handler = make()
+    kwargs = {} if quarantine_seconds is None else {"quarantine_seconds": QUIET}
+    handler = make(**kwargs)
     handler.process_existing_files(inbox)
+    assert handled == []
 
+    # Past the quiet period, but the file changed: the sweep re-observes it
+    # and, now complete, hands it to process_file instead of quarantining it.
     clock.now += QUIET * 2
     path.write_bytes(COMPLETE)
     handler.sweep_deferred()
 
     assert handled == [str(path)]
     assert failed_files(failed) == []
+    assert handler.deferred_count == 0
 
 
 def test_file_swapped_just_before_move_is_not_quarantined(
@@ -190,7 +201,7 @@ def test_file_swapped_just_before_move_is_not_quarantined(
     inbox, failed, stats, _, handled, make = setup
     path = inbox / "swapped.ofx"
     path.write_bytes(STUCK)
-    handler = make()
+    handler = make(quarantine_seconds=QUIET)
     handler.process_existing_files(inbox)
     real_move = handler_module.move
     replacement = STUCK + b"<NEW>"
@@ -215,12 +226,21 @@ def test_file_swapped_just_before_move_is_not_quarantined(
     assert entry.deferred_since >= QUIET
 
 
-@pytest.mark.parametrize("quarantine_seconds", [0, -5])
-def test_quarantine_disabled_by_config(setup, clock, quarantine_seconds):
+@pytest.mark.parametrize(
+    "quarantine_seconds",
+    [None, config.parse_quarantine_seconds(None), 0, -5],
+)
+def test_quarantine_off_by_default_and_when_not_positive(
+    setup, clock, quarantine_seconds
+):
     inbox, failed, _, _, handled, make = setup
     path = inbox / "kept.ofx"
     path.write_bytes(STUCK)
-    handler = make(quarantine_seconds=quarantine_seconds)
+    kwargs = (
+        {} if quarantine_seconds is None else {"quarantine_seconds": quarantine_seconds}
+    )
+    handler = make(**kwargs)
+    assert not handler.quarantine_enabled
     handler.process_existing_files(inbox)
 
     clock.now += 10 * QUIET
@@ -235,19 +255,21 @@ def test_quarantine_disabled_by_config(setup, clock, quarantine_seconds):
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        (None, 600.0),
-        ("", 600.0),
-        ("  ", 600.0),
-        ("soon", 600.0),
-        ("nan", 600.0),
-        ("inf", 600.0),
+        (None, 0.0),
+        ("", 0.0),
+        ("  ", 0.0),
+        ("soon", 0.0),
+        ("nan", 0.0),
+        ("inf", 0.0),
+        ("-inf", 0.0),
         ("0", 0.0),
-        ("-1", -1.0),
+        ("-1", 0.0),
         ("120", 120.0),
     ],
 )
-def test_quarantine_seconds_config(raw, expected):
+def test_quarantine_seconds_config_defaults_to_report_only(raw, expected):
     assert config.parse_quarantine_seconds(raw) == expected
+    assert config.DEFAULT_INTAKE_QUARANTINE_SECONDS == 0
 
 
 def test_startup_scan_is_bounded_with_several_stuck_files(setup, clock):
@@ -338,3 +360,90 @@ def test_intake_incomplete_is_a_safe_stats_code(tmp_path):
     assert AppStats.load(str(path)).deferred == 0
     path.write_text(json.dumps({"deferred": 4}))
     assert AppStats.load(str(path)).deferred == 4
+
+
+def test_paused_writer_on_final_name_is_never_moved_by_default(setup, clock):
+    """A producer writing to the final name pauses, then resumes (#79 review).
+
+    With the default (report-only) config the partial file must stay in the
+    inbox however long the pause, and be processed once it is complete.
+    """
+    inbox, failed, stats, stats_path, handled, make = setup
+    path = inbox / "paused-writer.ofx"
+    head, tail = COMPLETE[:12], COMPLETE[12:]
+    handler = make()
+
+    with path.open("wb") as writer:
+        writer.write(head)
+        writer.flush()
+        handler.process_existing_files(inbox)
+        assert handler.deferred_count == 1
+
+        # Unchanged for far longer than the former 600 s quiet period.
+        for _ in range(100):
+            clock.now += QUIET
+            handler.sweep_deferred()
+            assert path.read_bytes() == head
+        assert failed_files(failed) == []
+        assert handled == []
+        assert json.loads(stats_path.read_text())["deferred"] == 1
+
+        writer.write(tail)
+
+    handler.sweep_deferred()
+
+    assert handled == [str(path)]
+    assert path.read_bytes() == COMPLETE
+    assert failed_files(failed) == []
+    assert stats.metrics.failed == 0
+    assert handler.deferred_count == 0
+
+
+def test_default_logs_omit_names_and_contents(
+    setup, clock, handler_module, monkeypatch, capsys
+):
+    """defer, quarantine and archive-failure lines carry only labels and codes."""
+    monkeypatch.delenv("LOG_SENSITIVE", raising=False)
+    inbox, failed, _, _, handled, make = setup
+    secret = b"<NAME>Jane Doe Private Payee 98765"
+    stuck_name = "Jane Doe checking 2026-01.ofx"
+    failing_name = "John Roe savings 2026-02.ofx"
+    stuck = inbox / stuck_name
+    failing = inbox / failing_name
+    stuck.write_bytes(STUCK + secret)
+    failing.write_bytes(STUCK + secret)
+    handler = make(quarantine_seconds=QUIET)
+    handler.process_existing_files(inbox)
+    real_move = handler_module.move
+
+    def move(source, target, **kwargs):
+        if Path(source).name == failing_name:
+            # Exception text that would leak if logged verbatim.
+            raise file_helpers.ArchiveError(f"{failing_name}: {secret.decode()}")
+        return real_move(source, target, **kwargs)
+
+    monkeypatch.setattr(handler_module, "move", move)
+    clock.now += QUIET
+    handler.sweep_deferred()
+
+    assert not stuck.exists()
+    assert failing.exists()
+    assert handled == []
+    out = capsys.readouterr()
+    logged = out.out + out.err
+    assert f"intake.deferred file={file_label(stuck_name)}" in logged
+    assert f"intake.deferred file={file_label(failing_name)}" in logged
+    assert f"intake.quarantined file={file_label(stuck_name)}" in logged
+    assert f"file.archive_failed file={file_label(failing_name)}" in logged
+    assert "[SENSITIVE]" not in logged
+    for private in (
+        stuck_name,
+        failing_name,
+        "Jane Doe",
+        "John Roe",
+        "Private Payee",
+        "TRNAMT",
+        "-5.12",
+        "<OFX>",
+    ):
+        assert private not in logged
