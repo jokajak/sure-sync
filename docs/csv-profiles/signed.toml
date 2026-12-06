@@ -1,0 +1,8 @@
+name = "synthetic-signed"
+version = 1
+date_format = "%m/%d/%Y"
+date_column = "Posting Date"
+description_column = "Memo"
+currency = "USD"
+amount_column = "Amount"
+reference_column = "Reference"
