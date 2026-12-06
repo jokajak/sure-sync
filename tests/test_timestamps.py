@@ -64,7 +64,7 @@ def test_every_model_inserts_with_default_timestamps(engine):
                     account_id=account.id,
                     date="2026-12-01",
                     description="Example Cafe",
-                    amount=5.0,
+                    amount="5.00",
                     currency="USD",
                     nature="expense",
                 )
