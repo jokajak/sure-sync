@@ -845,14 +845,30 @@ def mark_failed(
     )
 
 
-def mark_ambiguous(engine: Engine, delivery_id: int, *, attempt: int) -> Delivery:
-    """``pending`` -> ``ambiguous``: the request may have reached Sure."""
+def mark_ambiguous(
+    engine: Engine,
+    delivery_id: int,
+    *,
+    attempt: int,
+    code: DeliveryErrorCode | str | None = None,
+) -> Delivery:
+    """``pending`` -> ``ambiguous``: the request may have reached Sure.
+
+    ``code`` (a fixed ``DeliveryErrorCode``, e.g. ``review_required``)
+    replaces ``last_error_code``; without it the code of an earlier failed
+    attempt is cleared, so it is never read as this attempt's reason.
+    """
+    if code is not None:
+        try:
+            code = DeliveryErrorCode(code).value
+        except ValueError:
+            raise ProvenanceError("unknown delivery error code") from None
     return _transition(
         engine,
         delivery_id,
         attempt,
         (DeliveryState.PENDING,),
-        {"state": DeliveryState.AMBIGUOUS.value},
+        {"state": DeliveryState.AMBIGUOUS.value, "last_error_code": code},
     )
 
 

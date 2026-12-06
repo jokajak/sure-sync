@@ -1,10 +1,10 @@
 # Idempotent delivery to Sure
 
 Issue #7. `TransactionsClient` (`core/clients/transactions_client.py`) can
-create transactions in Sure idempotently. The worker does **not** use this yet:
-it still calls `create_transaction()` / `TransactionsClient.create()`. The
-worker is wired up once the delivery state from #5 (pending, delivered,
-failed) exists to record each row's `external_id` and outcome.
+create transactions in Sure idempotently, and `core/services/delivery.py`
+joins it to the persisted delivery state from #5 (see
+[Durable delivery](#durable-delivery)). The worker does **not** use either
+yet: it still calls `create_transaction()` / `TransactionsClient.create()`.
 
 ## Sure's contract
 
@@ -264,3 +264,106 @@ amount, account, `external_id`, response bodies and URLs go to
     `ambiguous` and `review`.
   - An explicit legacy path is only for rows independently known never to
     have been sent, and only when an operator chooses it.
+
+## Durable delivery
+
+`core/services/delivery.py` delivers one canonical transaction
+(`canonical_transaction`, #5) and records every step in the `delivery` table,
+so a crash or an unknown outcome never leads to a blind re-send. It is not
+wired into the worker, web or CLI yet.
+
+### `deliver_canonical(engine, client, canonical_id, sure_account_id, *, text)`
+
+1. **Payload.** Date, signed amount and currency come from the canonical row.
+   Its amount is signed as in the statement (positive = money into the
+   account, like OFX `TRNAMT`), so it is sent as an absolute amount plus a
+   nature, exactly like `Transaction.from_ofx_data`. The canonical row stores
+   only a normalized `description_key`, never the payee, so the display text
+   (`DeliveryText(name, description=None, notes=None)`) must be passed by the
+   caller. A blank name, an amount Sure cannot store, a blank Sure account or
+   an unknown canonical raises `DeliveryInputError`/`ProvenanceError` before
+   anything is written or sent. The name is not part of the evidence check.
+2. **Capability.** `supports_idempotency()` (a read-only GET). If support is
+   not confirmed the result is `refused`: no delivery row is written and
+   nothing is posted. There is no fallback to the legacy `create()`.
+3. **Intent.** `begin_delivery` commits the `pending` row (attempt *n*)
+   before the POST. A second caller for the same canonical, while one is
+   pending, ambiguous or succeeded, gets `IllegalDeliveryTransition` and
+   sends nothing, so concurrent deliveries post at most once.
+4. **Send.** `deliver_with_retry(transaction, external_id=canonical_id)` with
+   `source = "sure_sync"` (only connect failures are retried).
+5. **Record** (compare-and-set on the attempt number):
+
+| client state | stored | `DeliveryStatus` |
+|---|---|---|
+| `created`, `existing` (with a remote id) | `succeeded`, `remote_id` | `delivered` |
+| `failed:sure_api_error:connection` | `failed`, `connection_error` | `failed` |
+| `failed:sure_api_error:401/403/422` | `failed`, `http_client_error` | `failed` |
+| `failed:invalid_transaction` | `failed`, `invalid_payload` | `failed` |
+| `failed:sure_idempotency_unsupported:probe` | `failed`, `idempotency_unsupported` | `failed` |
+| `review:*` | `ambiguous`, `review_required` | `review` |
+| `ambiguous`, or anything else | `ambiguous` | `ambiguous` |
+
+`failed` is used only for the client's definite no-write cases; an
+unrecognised failure code is stored as `ambiguous`. An exception raised by
+the client after the intent was committed also leaves the row `ambiguous`
+and is re-raised. If another worker changed the row first (see `stale_after`
+below), nothing is overwritten and the outcome reports the row as found with
+`raced=True`.
+
+The result is a `DeliveryOutcome` (status, stored state, attempt, remote id,
+the client's safe state as `code`, number of POSTs).
+
+### `recover_deliveries(engine, client, *, text_for=None, stale_after=5 min)`
+
+Recovery reads Sure first, with `TransactionsClient.find_by_external_id`.
+That lookup never POSTs. Sure's list endpoint has no `external_id` filter,
+so it lists the Sure account between the canonical date ± `window_days`
+(default 7), with no name, amount or type filter, and keeps the rows whose
+`external_id` and `source` are exactly ours. It returns `found` (one row,
+matching account, date, currency and signed amount), `mismatch` (one row that
+differs, or more than one: `duplicate`), `absent`, or `unknown` (an error, a
+non-200, a malformed body, rows without the `external_id`/`source` keys, or
+more than 50 pages).
+
+Rows not updated for `stale_after` (so no running delivery owns them):
+
+- **`pending`**: the request may have been sent. It becomes `ambiguous`
+  (`mark_ambiguous`) and is resolved as below.
+- **`ambiguous`**:
+  - `found` -> `succeeded` with that remote id. A rename in Sure does not
+    matter: the match is by key and creation-time fields.
+  - `mismatch` -> left `ambiguous` (review). Never failed, never re-sent.
+  - `unknown` -> left `ambiguous`.
+  - `absent` -> re-sent only if all of these hold, otherwise left
+    `ambiguous`: the row is not marked `review_required`; `text_for(canonical_id)`
+    returns display text; and `supports_idempotency()` is True. The re-send
+    goes through the normal path: `ambiguous -> failed (remote_not_found)`,
+    then `deliver_canonical` (`failed -> pending`, attempt + 1).
+- **`failed` with `remote_not_found`**: a recovery crashed between those two
+  steps. It is re-sent under the same conditions. Other failed rows are left
+  to the caller (`deliver_canonical` retries them).
+
+Why the re-send is safe, and only then: a lookup miss is **not** proof that
+nothing was written. The entry may have been moved outside the window, or a
+write may still be landing. What makes a second POST harmless is Sure's own
+key lookup behind the unique index on `(account, source, external_id)`: it
+returns the existing entry (200) instead of creating another one. The
+evidence check still applies to that answer. Without confirmed support that
+guarantee does not exist, so recovery never sends. A row whose earlier
+answer was a review (including `review:sure_idempotency_unsupported`, where
+the server ignored the key) is marked `review_required` and is never re-sent
+automatically, even by a new process whose probe says "supported".
+
+The result is a `RecoveryReport` of `RecoveryItem`s (action `delivered`,
+`redelivered`, `review`, `unresolved` or `skipped`, a fixed-word reason, the
+remote id, mismatched fields, and the re-send's `DeliveryOutcome`). Default
+log lines carry only labels and codes (`delivery.deliver status=ambiguous
+attempt=1 posts=1`, `delivery.recover item action=delivered reason=found`,
+`txn.lookup absent`). Canonical UUIDs, Sure ids, accounts, amounts and text
+go to `log_sensitive()` only.
+
+Residual risks: a person editing an entry's date by more than `window_days`
+makes the lookup miss it. The re-send then gets the entry back through
+Sure's key lookup, and the evidence check reports it as a review. Rows that
+stay `unresolved` or `review` need an operator. There is no UI for that yet.
