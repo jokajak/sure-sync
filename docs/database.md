@@ -160,6 +160,16 @@ refreshed and a failed one returns to `pending`. If that changes any planning
 evidence (source format, profile, currency or coverage), `evidence_generation`
 is incremented.
 
+Every change to an existing import (refresh, reopen, attempt count,
+`fail_import`, `apply_plan`'s claim) is a single database-side
+`UPDATE ... WHERE outcome = <read> AND evidence_generation = <read>`, with
+counters incremented in SQL. A refresh that loses that race writes nothing,
+re-reads the row and recomputes; it never reuses a generation for different
+evidence and never reopens an import completed after it was read. This does
+not depend on row locks, which SQLite does not have. `fail_import` accepts an
+optional `evidence_generation` so a failure found under old evidence cannot
+fail a refreshed import.
+
 **Stale plans.** A plan is valid only for the inputs it was computed from.
 Read them with `planning_inputs(engine, import_id)` (coverage, canonical
 history, `evidence_generation`, `history_count`) and pass the generation and

@@ -16,6 +16,15 @@ and mismatched metadata for it raises ``ImportConflictError``. A ``pending``
 or ``failed`` import holds no observations (``apply_plan`` is atomic), so
 its metadata is refreshed and a failed one is reopened as ``pending``.
 
+Every write to an existing import is one database-side compare-and-set on
+the ``(outcome, evidence_generation)`` that was read, with counters
+incremented in SQL. If another writer got there first, nothing is written and
+the row is read again and the decision recomputed (a few tries, then
+``ProvenanceError``). This holds on SQLite too, where ``SELECT ... FOR
+UPDATE`` locks nothing and a plain ``SELECT`` starts no transaction: a refresh
+can never reuse a generation for different evidence, and never reopens or
+changes an import that was completed after it was read.
+
 Stale plans
 -----------
 A plan is only valid for the evidence it was computed from. Two inputs can
@@ -110,6 +119,7 @@ SAFE_METADATA_KEYS = frozenset(
 )
 
 _COMPLETED = (ImportOutcome.SUCCEEDED.value, ImportOutcome.PARTIAL.value)
+_RECORD_TRIES = 4
 
 
 class ProvenanceError(ValueError):
@@ -246,9 +256,10 @@ def record_import(
         "coverage_complete": bool(coverage_complete),
     }
 
-    # Retry once: a concurrent caller may insert the same key between our
-    # lookup and insert; the unique constraint turns that into a lookup.
-    for _ in range(2):
+    # A few tries: a concurrent caller may insert the same key between our
+    # lookup and insert (the unique constraint turns that into a lookup), or
+    # change the row between our read and our compare-and-set update.
+    for _ in range(_RECORD_TRIES):
         with _session(engine) as session:
             try:
                 with session.begin():
@@ -265,6 +276,7 @@ def record_import(
                             file_sha256=file_sha256,
                             outcome=ImportOutcome.PENDING.value,
                             attempt_count=1,
+                            evidence_generation=1,
                             created_at=now,
                             updated_at=now,
                             **fields,
@@ -273,29 +285,56 @@ def record_import(
                         session.flush()
                         return record, True
 
-                    if existing.outcome in _COMPLETED:
-                        if any(getattr(existing, k) != v for k, v in fields.items()):
-                            raise ImportConflictError(
-                                "these bytes were already imported for this "
-                                "account with different metadata"
-                            )
-                    else:
-                        if any(getattr(existing, k) != v for k, v in fields.items()):
-                            # Any plan made from the old evidence is now stale.
-                            existing.evidence_generation += 1
-                        for key, value in fields.items():
-                            setattr(existing, key, value)
-                        existing.outcome = ImportOutcome.PENDING.value
-                        existing.error_code = None
-                        existing.completed_at = None
-                    existing.attempt_count += 1
-                    existing.updated_at = now
-                    session.add(existing)
-                    session.flush()
-                    return existing, False
+                    read_outcome = existing.outcome
+                    read_generation = existing.evidence_generation
+                    values = _refresh_values(existing, fields)
+                    # Database-side compare-and-set: the write only lands on
+                    # the exact state that was read (no ORM-computed values).
+                    result = session.exec(
+                        update(StatementImport)
+                        .where(StatementImport.id == existing.id)
+                        .where(StatementImport.outcome == read_outcome)
+                        .where(StatementImport.evidence_generation == read_generation)
+                        .values(
+                            attempt_count=StatementImport.attempt_count + 1,
+                            updated_at=now,
+                            **values,
+                        )
+                        .execution_options(synchronize_session=False)
+                    )
+                    if result.rowcount == 1:
+                        session.expire_all()
+                        return session.get(StatementImport, existing.id), False
             except IntegrityError:
-                continue
-    raise ProvenanceError("could not record the import")
+                pass
+        # Lost a race: nothing was written; read the new state and recompute.
+    raise ProvenanceError("could not record the import: concurrent changes")
+
+
+def _refresh_values(existing: StatementImport, fields: dict) -> dict:
+    """Column updates for re-recording ``existing``, from the state just read.
+
+    A completed import is never changed (beyond the attempt counter) and
+    conflicting metadata for it raises. A pending or failed import takes the
+    new metadata, returns to ``pending``, and gets a new evidence generation
+    if any planning evidence changed.
+    """
+    changed = any(getattr(existing, k) != v for k, v in fields.items())
+    if existing.outcome in _COMPLETED:
+        if changed:
+            raise ImportConflictError(
+                "these bytes were already imported for this "
+                "account with different metadata"
+            )
+        return {}
+    return {
+        **fields,
+        "outcome": ImportOutcome.PENDING.value,
+        "error_code": None,
+        "completed_at": None,
+        # Any plan made from the old evidence is now stale.
+        "evidence_generation": StatementImport.evidence_generation + int(changed),
+    }
 
 
 def get_import(engine: Engine, import_id: int) -> StatementImport | None:
@@ -303,19 +342,38 @@ def get_import(engine: Engine, import_id: int) -> StatementImport | None:
         return session.get(StatementImport, import_id)
 
 
-def fail_import(engine: Engine, import_id: int, code: ImportErrorCode | str) -> None:
-    """Mark a pending import failed with a fixed error code (never free text)."""
+def fail_import(
+    engine: Engine,
+    import_id: int,
+    code: ImportErrorCode | str,
+    *,
+    evidence_generation: int | None = None,
+) -> None:
+    """Mark a pending import failed with a fixed error code (never free text).
+
+    A single database-side compare-and-set on ``outcome = 'pending'`` (and on
+    ``evidence_generation`` when given, so a failure found under old evidence
+    cannot fail a refreshed import). A completed import is never changed.
+    """
     try:
         code = ImportErrorCode(code)
     except ValueError:
         raise ProvenanceError("unknown import error code") from None
+    if evidence_generation is not None and type(evidence_generation) is not int:
+        raise ProvenanceError("evidence_generation must be an integer")
     with _session(engine) as session, session.begin():
         now = utc_now()
-        result = session.exec(
+        statement = (
             update(StatementImport)
             .where(StatementImport.id == import_id)
             .where(StatementImport.outcome == ImportOutcome.PENDING.value)
-            .values(
+        )
+        if evidence_generation is not None:
+            statement = statement.where(
+                StatementImport.evidence_generation == evidence_generation
+            )
+        result = session.exec(
+            statement.values(
                 outcome=ImportOutcome.FAILED.value,
                 error_code=code.value,
                 updated_at=now,
@@ -701,7 +759,7 @@ def begin_delivery(engine: Engine, canonical_id: str, sure_account_id: str) -> D
                         .where(Delivery.attempts == existing.attempts)
                         .values(
                             state=DeliveryState.PENDING.value,
-                            attempts=existing.attempts + 1,
+                            attempts=Delivery.attempts + 1,
                             updated_at=now,
                         )
                     )

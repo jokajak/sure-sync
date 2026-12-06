@@ -666,6 +666,166 @@ def test_candidates_in_another_currency_are_rejected(engine):
     assert apply(engine, imported.id, rows, plan).outcome == ImportOutcome.SUCCEEDED
 
 
+# ------------------------------------------------ SQLite refresh races (#73)
+
+
+@pytest.fixture
+def sqlite_pair(sqlite_url):
+    """Two independent engines (separate connection pools) on one SQLite file."""
+    db.init_db()
+    first = db.get_engine()
+    # Same configuration and pragmas as core.db, but not the cached engine.
+    second = db._engine_for.__wrapped__(first.url)
+    assert first is not second
+    assert first.url.database == second.url.database
+    yield first, second
+    second.dispose()
+    first.dispose()
+
+
+def interleave(monkeypatch, competitor):
+    """Run ``competitor`` once, between record_import's read and its write."""
+    original = prov._refresh_values
+    calls = []
+
+    def hooked(existing, fields):
+        calls.append(existing.evidence_generation)
+        if len(calls) == 1:
+            competitor()
+        return original(existing, fields)
+
+    monkeypatch.setattr(prov, "_refresh_values", hooked)
+    return calls
+
+
+def test_concurrent_refreshes_never_share_a_generation(sqlite_pair, monkeypatch):
+    a, b = sqlite_pair
+    account_id = make_account(a)
+    imported, _ = record(a, account_id)
+    assert imported.evidence_generation == 1
+    seen = {}
+
+    def refresh_on_b():
+        row, created = record(b, account_id, coverage_complete=True, **JANUARY)
+        seen["b"] = row
+
+    calls = interleave(monkeypatch, refresh_on_b)
+    mine, created = record(
+        a,
+        account_id,
+        currency="USD",
+        coverage_start=date(2024, 1, 1),
+        coverage_end=date(2024, 1, 15),
+    )
+    # A read generation 1; B (also through the hook) read 1 and committed 2;
+    # A lost its compare-and-set, re-read 2 and recomputed from B's state.
+    assert calls == [1, 1, 2]
+    assert not created
+    assert seen["b"].evidence_generation == 2
+    assert seen["b"].coverage_complete
+    assert mine.id == imported.id
+    assert mine.evidence_generation == 3
+    assert (mine.coverage_end, mine.coverage_complete) == (date(2024, 1, 15), False)
+    assert mine.attempt_count == 3
+    stored = prov.get_import(b, imported.id)
+    assert (stored.evidence_generation, stored.coverage_end) == (3, date(2024, 1, 15))
+
+    # A plan made from B's evidence (generation 2) is stale.
+    rows = [obs("r1", fp(account_id, 5, "-3", "parking"))]
+    with pytest.raises(prov.StalePlanError):
+        prov.apply_plan(
+            a,
+            imported.id,
+            rows,
+            plan_reconciliation(rows, ()),
+            evidence_generation=2,
+            history_count=0,
+        )
+
+
+@pytest.mark.parametrize("same_metadata", [True, False])
+def test_refresh_cannot_reopen_an_import_completed_concurrently(
+    sqlite_pair, monkeypatch, same_metadata
+):
+    a, b = sqlite_pair
+    account_id = make_account(a)
+    imported, _ = record(a, account_id, **JANUARY)
+    rows = [obs("r1", fp(account_id, 5, "-3", "parking"))]
+
+    def apply_on_b():
+        inputs = prov.planning_inputs(b, imported.id)
+        prov.apply_plan(
+            b,
+            imported.id,
+            rows,
+            plan_reconciliation(rows, inputs.history, inputs.coverage),
+            evidence_generation=inputs.evidence_generation,
+            history_count=inputs.history_count,
+        )
+
+    calls = interleave(monkeypatch, apply_on_b)
+    if same_metadata:
+        # The refresh read "pending" but must not write "pending" back.
+        row, created = record(a, account_id, **JANUARY)
+        assert not created
+        assert row.outcome == ImportOutcome.SUCCEEDED
+    else:
+        with pytest.raises(prov.ImportConflictError):
+            record(a, account_id, currency="USD")
+    assert len(calls) == 2
+
+    stored = prov.get_import(b, imported.id)
+    assert stored.outcome == ImportOutcome.SUCCEEDED
+    assert stored.evidence_generation == 1
+    assert stored.completed_at is not None
+    assert (stored.currency, stored.coverage_end) == ("USD", date(2024, 1, 31))
+    assert table_count(b, "import_observation") == 1
+    assert table_count(b, "canonical_transaction") == 1
+
+
+def test_fail_import_follows_the_same_compare_and_set_rule(sqlite_pair, monkeypatch):
+    a, b = sqlite_pair
+    account_id = make_account(a)
+    imported, _ = record(a, account_id)
+
+    # A refresh that read "pending" while B marked the import failed acts on
+    # the failed state it re-reads (reopening is legal from failed) instead
+    # of writing over a state it never saw.
+    with monkeypatch.context() as patch:
+        calls = interleave(
+            patch, lambda: prov.fail_import(b, imported.id, "parse_error")
+        )
+        row, _ = record(a, account_id, profile_name="bank-x", profile_version=2)
+    assert len(calls) == 2
+    assert row.outcome == ImportOutcome.PENDING
+    assert row.error_code is None
+    assert row.evidence_generation == 2
+
+    # A failure found under old evidence cannot fail the refreshed import.
+    with pytest.raises(prov.ProvenanceError):
+        prov.fail_import(b, imported.id, "parse_error", evidence_generation=1)
+    assert prov.get_import(b, imported.id).outcome == ImportOutcome.PENDING
+    prov.fail_import(b, imported.id, "parse_error", evidence_generation=2)
+    assert prov.get_import(a, imported.id).outcome == ImportOutcome.FAILED
+
+    # A completed import is never failed.
+    reopened, _ = record(a, account_id, profile_name="bank-x", profile_version=2)
+    inputs = prov.planning_inputs(a, reopened.id)
+    rows = [obs("r1", fp(account_id, 5, "-3", "parking"))]
+    prov.apply_plan(
+        a,
+        reopened.id,
+        rows,
+        plan_reconciliation(rows, inputs.history),
+        evidence_generation=inputs.evidence_generation,
+        history_count=inputs.history_count,
+    )
+    before = snapshot(b)
+    with pytest.raises(prov.ProvenanceError):
+        prov.fail_import(b, reopened.id, "internal_error")
+    assert snapshot(b) == before
+
+
 # -------------------------------------------------------------- uniqueness
 
 
