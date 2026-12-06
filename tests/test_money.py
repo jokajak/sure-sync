@@ -15,7 +15,7 @@ os.environ.setdefault("API_KEY", "test-key")
 
 import pytest  # noqa: E402
 from ofxparse import OfxParser  # noqa: E402
-from sqlmodel import Session, SQLModel, select  # noqa: E402
+from sqlmodel import Session, select  # noqa: E402
 
 from core.clients.base_client import BaseClient  # noqa: E402
 from core.clients.transactions_client import TransactionsClient  # noqa: E402
@@ -332,25 +332,14 @@ def test_exists_handles_missing_currency():
 
 
 def test_db_round_trip_is_exact(monkeypatch, tmp_path):
-    from datetime import datetime, timezone
-
-    from sqlmodel import create_engine
+    from core.db import get_engine, init_db
     from core.models.transaction_db import Transaction as TransactionDb
     from core.services import transaction_service
 
-    # Newer sqlmodel releases refuse the naive datetime.utcnow() default of
-    # created_at on insert. That is unrelated to amounts, so give the row an
-    # aware timestamp here and keep this test about the amount column.
-    def make_row(**kwargs):
-        kwargs.setdefault("created_at", datetime.now(timezone.utc))
-        return TransactionDb(**kwargs)
-
-    # Use a private engine: core.db may already have been imported by another
-    # test module with a different DATA_PATH, so its engine can't be relied on.
-    engine = create_engine(f"sqlite:///{tmp_path / 'money.db'}")
-    monkeypatch.setattr(transaction_service, "engine", engine)
-    monkeypatch.setattr(transaction_service, "TransactionDb", make_row)
-    SQLModel.metadata.create_all(engine)
+    # A private, fully migrated database (Alembic head), not create_all.
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'money.db'}")
+    init_db()
+    engine = get_engine()
     amounts = [Decimal("5.10"), Decimal("0.0001"), Decimal("12345678901.2345"), Decimal("0")]
     for i, amount in enumerate(amounts):
         txn = Transaction("acc-1", "2024-01-02", amount, f"t{i}",
@@ -363,3 +352,4 @@ def test_db_round_trip_is_exact(monkeypatch, tmp_path):
     assert [r.amount for r in rows] == ["5.10", "0.0001", "12345678901.2345", "0"]
     assert [r.amount_decimal for r in rows] == amounts
     assert json.dumps([r.model_dump(mode="json") for r in rows])
+    engine.dispose()
