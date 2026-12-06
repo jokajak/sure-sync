@@ -71,6 +71,28 @@ def test_same_ref_is_scoped_by_account():
     assert [row.outcome for row in decisions] == [Outcome.NEW, Outcome.MATCH]
 
 
+def test_same_ref_in_other_currency_is_new_without_declared_coverage():
+    euro = replace(KEY, currency="EUR")
+    (decision,) = plan_reconciliation(
+        [Observation("usd", KEY, "same")],
+        [Canonical("previous-eur", euro, "same")],
+    ).decisions
+    assert decision.outcome == Outcome.NEW
+    assert decision.canonical_ids == ()
+
+
+def test_same_ref_in_two_currencies_matches_only_within_each_currency():
+    euro = replace(KEY, currency="EUR")
+    decisions = plan_reconciliation(
+        [Observation("usd", KEY, "same"), Observation("eur", euro, "same")],
+        [Canonical("previous-eur", euro, "same"), Canonical("previous-usd", KEY, "same")],
+    ).decisions
+    assert [(row.outcome, row.canonical_ids) for row in decisions] == [
+        (Outcome.MATCH, ("previous-usd",)),
+        (Outcome.MATCH, ("previous-eur",)),
+    ]
+
+
 @pytest.mark.parametrize("duplicate_in_history", [False, True])
 def test_repeated_stable_id_goes_to_review(duplicate_in_history):
     history = [Canonical("first", KEY, "bank-id")]
