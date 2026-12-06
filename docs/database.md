@@ -6,8 +6,9 @@ The Compose services share that mount. For a local run outside the container,
 set `DATA_PATH` to a writable, absolute path. Use the same value for any worker
 and dashboard processes sharing the database.
 
-For PostgreSQL, install `requirements-postgres.txt` in addition to the base
-requirements (or build the development Compose images with the
+For PostgreSQL, install `requirements-postgres.lock` (the base requirements
+plus the driver; see [dependencies.md](dependencies.md)) instead of
+`requirements.lock` (or build the development Compose images with the
 `INSTALL_POSTGRES=true` build argument). Use a dedicated database and
 inject a URL through a secret or a protected environment file:
 

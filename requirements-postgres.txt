@@ -1,1 +1,2 @@
+# PostgreSQL driver input; locked with requirements.txt in requirements-postgres.lock.
 psycopg[binary]>=3.2,<4
