@@ -49,7 +49,9 @@ class StubSure:
             self.lookups.append(query)
             transactions = self.delivered
             if "search" in query:
-                transactions = [item for item in transactions if item["name"] in query["search"]]
+                transactions = [
+                    item for item in transactions if item["name"] in query["search"]
+                ]
             result = {
                 "transactions": [
                     {**item, "amount": str(item["amount"])} for item in transactions
@@ -197,7 +199,13 @@ def test_worker_ingests_mapped_ofx_and_dashboard_can_read_it(ingest):
     assert sure.lookups[0]["start_date"] == ["2026-01-05"]
     assert sure.lookups[0]["end_date"] == ["2026-01-06"]
     assert [
-        (tx["account_id"], tx["date"], tx["amount"], tx["nature"], tx["currency"].upper())
+        (
+            tx["account_id"],
+            tx["date"],
+            tx["amount"],
+            tx["nature"],
+            tx["currency"].upper(),
+        )
         for tx in sure.delivered
     ] == [
         (REMOTE_ACCOUNT, "2026-01-05", -12.34, "expense", "USD"),
