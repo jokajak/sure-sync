@@ -1,0 +1,25 @@
+[extend]
+useDefault = true
+
+# Limit the Sure-specific rule to deployment/config/doc contexts; Python
+# assignments and language expressions remain under the default rules.
+[[rules]]
+id = "sure-sync-api-key"
+description = "Literal token-shaped Sure Sync deployment API key"
+path = '''(?i)(?:^|/)(?:\.env(?:\.[^/]+)?|[^/]+\.(?:env|ya?ml|sh|md)|Dockerfile(?:\.[^/]+)?)$'''
+regex = '''(?mi)(?:^|[ \t])(?:-[ \t]+|-e[ \t]+|--env[ \t]+|export[ \t]+)?["']?API_KEY["']?[ \t]*[:=][ \t]*["']?([a-z0-9][a-z0-9._~+/%=:-]{15,})(?:[ \t"'#`]|$)'''
+secretGroup = 1
+keywords = ["api_key"]
+
+[[rules]]
+id = "sure-sync-database-password"
+description = "Literal password in a Sure Sync PostgreSQL deployment URL"
+path = '''(?i)(?:^|/)(?:\.env(?:\.[^/]+)?|[^/]+\.(?:env|ya?ml|sh|md)|Dockerfile(?:\.[^/]+)?)$'''
+regex = '''(?mi)(?:^|[ \t])(?:-[ \t]+|-e[ \t]+|--env[ \t]+|export[ \t]+)?["']?DATABASE_URL["']?[ \t]*[:=][ \t]*["']?postgres(?:ql)?(?:\+psycopg)?://[^:/'" \t\r\n]+:([^@/'" \t\r\n${}]+)@'''
+secretGroup = 1
+keywords = ["database_url"]
+
+[[rules.allowlists]]
+description = "Exact documented database password placeholder"
+regexTarget = "secret"
+regexes = ['''^URL_ENCODED_PASSWORD$''']

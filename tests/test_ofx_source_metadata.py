@@ -216,7 +216,5 @@ def test_worker_rejects_whole_statement_before_sure_lookup_or_write(
     (failed,) = (tmp_path / "failed").rglob("*.ofx")
     assert failed.read_bytes() == payload
     stats.on_failure.assert_called_once()
-    error = stats.on_failure.call_args.args[1]
-    assert isinstance(error, OfxParserException)
-    assert str(error) == "Missing or empty FITID"
+    assert stats.on_failure.call_args.args[1] == "parse_error"
     stats.on_success.assert_not_called()

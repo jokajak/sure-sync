@@ -3,3 +3,25 @@ account-mapping.yml
 __pycache__/
 *.log
 data
+build/
+*.egg-info/
+
+# Local configuration, statements, and database files. Use tests/fixtures
+# only for fixtures generated entirely from invented data.
+.env.*
+!.env.example
+*.[oO][fF][xX]
+*.[qQ][fF][xX]
+*.[cC][sS][vV]
+!tests/fixtures/**/*.[oO][fF][xX]
+!tests/fixtures/**/*.[qQ][fF][xX]
+!tests/fixtures/**/*.[cC][sS][vV]
+*.[sS][qQ][lL][iI][tT][eE]
+*.[sS][qQ][lL][iI][tT][eE]3
+*.[dD][bB]
+*.[sS][qQ][lL][iI][tT][eE]-*
+*.[sS][qQ][lL][iI][tT][eE]3-*
+*.[dD][bB]-*
+/archive/
+/exports/
+/statements/

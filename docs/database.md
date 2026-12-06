@@ -6,8 +6,9 @@ The Compose services share that mount. For a local run outside the container,
 set `DATA_PATH` to a writable, absolute path. Use the same value for any worker
 and dashboard processes sharing the database.
 
-For PostgreSQL, install `requirements-postgres.txt` in addition to the base
-requirements (or build the development Compose images with the
+For PostgreSQL, install `requirements-postgres.lock` (the base requirements
+plus the driver; see [dependencies.md](dependencies.md)) instead of
+`requirements.lock` (or build the development Compose images with the
 `INSTALL_POSTGRES=true` build argument). Use a dedicated database and
 inject a URL through a secret or a protected environment file:
 
@@ -89,6 +90,36 @@ database and adopts matching pre-Alembic tables without changing rows.
 If the schema does not match, startup fails rather than dropping or stamping
 tables blindly. Correct the schema on a copy first. Roll back by restoring a
 verified backup, not by dropping the baseline tables.
+
+### Upgrading: amount migration
+
+Revision `0002_exact_transaction_amount` converts the transaction log's
+`amount` column from a float (SQLite `REAL`, PostgreSQL `double precision`)
+to exact fixed-point text such as `12.34`.
+
+- **What it preserves.** Each legacy value is rendered as the shortest
+  plain decimal that converts back to exactly the same double, so
+  `float(new_text) == old_value` for every row and two distinct legacy
+  values never become identical. An amount that was a short decimal comes
+  back unchanged (`12.34`); a double that only approximates a decimal, such
+  as the sum `0.1 + 0.2`, keeps its full form (`0.30000000000000004`)
+  rather than being rounded onto a neighbouring value.
+- **What it cannot recover.** Decimal digits the old `REAL` storage already
+  lost are gone: trailing zeros (`5.10` was stored as `5.1`) and any digits
+  beyond what a double holds. Review such rows by hand if they matter.
+- **Preflight.** Before changing the schema, the migration checks that every
+  converted value round-trips to its stored double and stops otherwise. The
+  error names only the affected transaction row ids, never amounts. The
+  written text is checked again after the column change.
+
+Recovery path: back up the database file (or take a `pg_dump`) before
+upgrading, as described above. If the upgrade stops with an amount
+migration error, keep the services stopped, restore the backup (a preflight
+failure leaves the schema unchanged, but restoring is the safe default),
+and report the row ids from the error message. Do not edit amounts in the
+live database to get past the check. The downgrade converts the text back
+to a float; it restores the original double for rows written by the
+upgrade and is only meant for rolling back a release.
 
 Pointing an existing installation at PostgreSQL does not transfer its
 SQLite data. Keep the old file and perform any cross-engine migration as an

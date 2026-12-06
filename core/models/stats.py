@@ -1,13 +1,23 @@
-from dataclasses import dataclass, asdict, field
-from core.helpers.file import read_json, write_json
-from typing import List
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from typing import List
+
+from core.helpers.errors import classify_error, sanitize_stored_error
+from core.helpers.file import read_json, write_json
+from core.helpers.labels import (  # noqa: F401 - re-exported
+    LEGACY_FILE,
+    file_label,
+    sanitize_stored_file_label,
+)
+from core.helpers.logger import log
+
 
 @dataclass
 class Metric:
     processed: int = 0
     success: int = 0
     failed: int = 0
+
 
 @dataclass
 class Account:
@@ -16,6 +26,7 @@ class Account:
     account_num: str | None = None
     last_transaction: datetime | None = "-"
     last_sync: datetime | None = "-"
+
 
 @dataclass
 class AppStats:
@@ -33,7 +44,7 @@ class AppStats:
         metric_obj = Metric(
             processed=raw_metrics.get("processed", 0),
             success=raw_metrics.get("success", 0),
-            failed=raw_metrics.get("failed", 0)
+            failed=raw_metrics.get("failed", 0),
         )
 
         # accounts
@@ -53,47 +64,75 @@ class AppStats:
                 if ":" in ofx_key:
                     parts = ofx_key.split(":", 1)
                     raw_num = parts[1] if parts[1] else ""
-                    account_num += raw_num[-4:] if len(raw_num) >=4 else raw_num
+                    account_num += raw_num[-4:] if len(raw_num) >= 4 else raw_num
                 else:
                     account_num += ofx_key[-4:] if len(ofx_key) >= 4 else ofx_key
 
                 account_obj = Account(
                     bank_name=mapping.bank_name or "Unknown Bank",
                     account_name=mapping.account_name or "Unnamed Account",
-                    account_num=account_num
+                    account_num=account_num,
                 )
 
                 accounts.append(account_obj)
         else:
             for acc in raw_accounts:
-                accounts.append(Account(
-                    bank_name=acc.get("bank_name", "Unknown Bank"),
-                    account_name=acc.get("account_name", "Unnamed Account"),
-                    account_num=acc.get("account_num"),
-                    last_transaction=acc.get("last_transaction", "-"),
-                    last_sync=acc.get("last_sync", "-")
-                ))
+                accounts.append(
+                    Account(
+                        bank_name=acc.get("bank_name", "Unknown Bank"),
+                        account_name=acc.get("account_name", "Unnamed Account"),
+                        account_num=acc.get("account_num"),
+                        last_transaction=acc.get("last_transaction", "-"),
+                        last_sync=acc.get("last_sync", "-"),
+                    )
+                )
 
         return cls(
             metrics=metric_obj,
             accounts=accounts,
-            last_file=stats_data.get("last_file", "-"),
-            last_error=stats_data.get("last_error", "-")
-        )         
+            # Older versions stored raw file names and exception text: keep
+            # only values matching the strict label / error-code grammars.
+            last_file=sanitize_stored_file_label(stats_data.get("last_file", "-")),
+            last_error=sanitize_stored_error(stats_data.get("last_error", "-")),
+        )
 
     def on_success(self, file_name: str, file_path: str):
         self.metrics.processed += 1
         self.metrics.success += 1
-        self.last_file = file_name
+        self.last_file = file_label(file_name)
         self.last_error = "-"
         self.save(file_path)
 
-    def on_failure(self, file_name: str, error: Exception, file_path: str):
+    def on_failure(self, file_name: str, error, file_path: str):
+        """Record a failed file.
+
+        ``error`` should be a safe category string from
+        ``core.helpers.errors.classify_error`` (e.g. ``parse_error`` or
+        ``sure_api_error:500``). If an exception is passed it is classified
+        here: raw exception text (API URLs with payees/amounts in the query,
+        account numbers) is never stored, because stats.json is served by
+        the dashboard at /api/stats.
+        """
         self.metrics.processed += 1
         self.metrics.failed += 1
-        self.last_file = file_name
-        self.last_error = str(error)
+        self.last_file = file_label(file_name)
+        category = error if isinstance(error, str) else classify_error(error)
+        self.last_error = sanitize_stored_error(category)
         self.save(file_path)
 
     def save(self, file_path: str):
-        write_json(file_path, asdict(self))
+        data = asdict(self)
+        # Validate again at the write boundary, whoever set these fields.
+        data["last_file"] = sanitize_stored_file_label(self.last_file)
+        data["last_error"] = sanitize_stored_error(self.last_error)
+        try:
+            write_json(file_path, data)
+        except Exception as error:
+            # Stats are best-effort. save() often runs inside the worker's
+            # failure handler, so re-raising would chain the original
+            # (possibly sensitive) exception into a traceback and stop the
+            # watcher. Log a fixed event without the path; write_json already
+            # sent the details to log_sensitive().
+            log(f"stats.write_failed error={type(error).__name__}")
+            return False
+        return True

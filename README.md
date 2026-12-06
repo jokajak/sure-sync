@@ -32,6 +32,15 @@ The current release includes a web dashboard for live status, processing statist
 - **web (optional)** – Provides monitoring, logs, and account mapping UI.
 > View the latest Docker image: [ghcr.io/shrestha-bishal/sure-sync-web:latest](https://ghcr.io/shrestha-bishal/sure-sync-web:latest)
 
+> [!IMPORTANT]
+> The published images above (`ghcr.io/shrestha-bishal/...`, also referenced
+> in `docker-compose.yml`) are built from the upstream project and **do not
+> include this fork's local-data hardening** (log redaction, safe dashboard
+> error stats, dashboard authentication, non-root/0600 file handling, archive
+> path sanitisation). Until this fork publishes its own images, build them from
+> this repository (`docker compose -f docker-compose.dev.yml up -d --build`).
+> See [docs/security.md](./docs/security.md#container-images).
+
 ## Deployment Modes
 ### **Standalone Mode (worker)**: 
 Runs only the ingestion worker without the UI.
@@ -98,6 +107,11 @@ Edit `.env` to set your Sure API credentials and folder paths. The main `.env` v
 | `DATA_PATH` | Host folder for persistent state and stats | `./data/` |
 | `API_URL` | Sure API base URL | `http://host.docker.internal:3000/api/v1/` |
 | `API_KEY` | Sure API key with read/write access | `your-api-key` |
+| `PUID` / `PGID` | Host uid/gid the containers run as (host folders must be owned by it) | `1000` |
+| `DASHBOARD_USERNAME` / `DASHBOARD_PASSWORD` | Optional HTTP Basic auth for the dashboard (recommended) | `admin` / `long-random-password` |
+| `LOG_SENSITIVE` | Log full transaction details for debugging (default `false`) | `false` |
+
+> Run `chmod 600 .env` and never commit it. See [docs/security.md](./docs/security.md) for authentication, log redaction, file permissions, backups and retention of archived statements.
 
 > To generate an API key in ~~Maybe~~ Sure, navigate to **Accounts > Settings > API Key**, select **Create New Key**, choose **Read / Write** permissions, and save the generated API key and copy the API base URL up to `/api/v1/`.
 
@@ -119,10 +133,13 @@ The service will automatically process any OFX or QFX files in the **consume/** 
   encoding; for OFX 2.x XML, UTF-8 is the default and ASCII, Windows-1252,
   and ISO-8859-1/15 declarations are supported.
 - Processed files are moved to `processed/` and failures to `failed/`.
+- Archive name collisions get a unique suffix; an existing statement is never replaced.
+- Archive volumes need hard-link and directory-sync support. The worker probes the exact processed directory before sending transactions to Sure. If that check fails, the statement stays in the inbox. If an archive fails after delivery despite the check, review the input and Sure before retrying.
 - Account mappings are managed through the web dashboard.
 
 ### Web Dashboard (optional)
 - Access the dashboard at `http://localhost:9000` or your configured port
+- The dashboard is bound to `127.0.0.1` by default. Set `DASHBOARD_USERNAME`/`DASHBOARD_PASSWORD` before exposing it on your network (see [docs/security.md](./docs/security.md))
 - Use **Accounts** to add mapped bank accounts
 - Dashboard also shows processing statistics and current app state
 
@@ -139,6 +156,28 @@ The service will automatically process any OFX or QFX files in the **consume/** 
 <img width="813" height="293" alt="image" src="https://github.com/user-attachments/assets/980dbeae-1f8d-40ba-8b17-8f18693f4197" />
 <img width="651" height="111" alt="image" src="https://github.com/user-attachments/assets/a78d7eaf-35c0-426f-bdb7-4bbbb2f84db5" />
 <img width="614" height="48" alt="image" src="https://github.com/user-attachments/assets/80d7c0bb-4dc3-4bf3-91b6-d8578ac891ae" />
+
+## Local CLI
+Sure Sync can also be installed as a local command-line tool (Python 3.11+), without Docker:
+
+```bash
+uv tool install git+https://github.com/jokajak/sure-sync
+# or, from a checkout
+pipx install .
+```
+
+Configuration comes from environment variables (`API_URL`, `API_KEY`, `DATA_PATH`, `DATABASE_URL`) or a `.env`-style file passed with `--env-file`. The database is chosen as in [docs/database.md](docs/database.md): `DATABASE_URL` wins; otherwise SQLite at `DATA_PATH/sure-sync.db`. When `DATA_PATH` is not set, the CLI stores its database and stats in a per-user directory: `$XDG_DATA_HOME/sure-sync` (default `~/.local/share/sure-sync`) on Linux, `~/Library/Application Support/sure-sync` on macOS. Containers keep using `/app/data`. Migrations are applied automatically on each command that touches the database. For PostgreSQL install the `postgres` extra (`sure-sync[postgres]`).
+
+```bash
+sure-sync --env-file ~/.config/sure-sync/.env status
+sure-sync accounts sure                     # list Sure account ids
+sure-sync accounts map --bank-id 021000021 --account-id 123456789 \
+  --sure-account-id <sure-id> --bank-name "My Bank" --account-name "Checking"
+sure-sync accounts list                     # account numbers shown as ••••6789
+sure-sync accounts list --json
+```
+
+`import`, `sync` and `review` are reserved for upcoming work and currently exit with an error.
 
 ### Contributing
 - Fork the repo, make changes, and submit a pull request.

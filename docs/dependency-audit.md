@@ -1,16 +1,19 @@
 # Dependency and container audits
 
-CI checks Python dependencies and both Dockerfile target images on dependency
-or Dockerfile changes, and weekly on the default branch. Only public advisory
-IDs are printed. No reports are uploaded, no images are published or run, and
+CI checks both the base and optional PostgreSQL Python dependencies and scans
+the worker and web images in each build variant. It runs when a
+requirements input or lock, the Dockerfile, or the audit workflow changes, and weekly
+on the default branch. The reports print only public advisory IDs. No reports are uploaded, no images are published or run, and
 no deployed configuration, finance data, or secrets are needed.
 
-The Python audit currently resolves the checked-in requirements with Python
-3.12. The container audit additionally scans what was actually installed in
-each candidate image, including OS and Python library packages. This does not
-make image builds reproducible: the base image tag and transitive dependency
-versions are not locked. Pinning them with a reviewed update and regeneration
-process remains follow-up work.
+The Python audit checks the exact versions in the hash-pinned lock each
+variant installs: `requirements.lock` for the default images and
+`requirements-postgres.lock` (base requirements plus the driver) for the
+PostgreSQL variant, where it also confirms that psycopg was included. The
+container audit scans OS and Python library packages installed in the default
+images and in images built with `--build-arg INSTALL_POSTGRES=true`. The base
+image is pinned by digest; see [dependencies.md](dependencies.md) for how
+locks and digests are regenerated and updated.
 
 Findings are initially **report-only**: a scanner failure, invalid result or
 failed image build fails the check, but an advisory does not. Triage any Python
@@ -22,8 +25,10 @@ Retest at expiry; do not add blanket ignores. Once an initial baseline has been
 reviewed, add a gate for new actionable findings separately.
 
 For local testing use an isolated virtual environment for `pip-audit==2.10.1`
-and run `pip-audit --strict -r requirements.txt`. To mirror the container check,
-build each target, save the image, and run Trivy 0.77.0 with
+and run `pip-audit --strict --disable-pip --require-hashes -r requirements.lock`
+and the same with `-r requirements-postgres.lock`. To mirror
+the container check, build each target once with defaults and once with
+`--build-arg INSTALL_POSTGRES=true`, save the images, and run Trivy 0.77.0 with
 `image --input <image.tar> --scanners vuln --pkg-types os,library --severity HIGH,CRITICAL`.
 A local scan uses public advisory lookups; only run it on source/build artifacts
 that contain no private data. See [pip-audit](https://github.com/pypa/pip-audit)
