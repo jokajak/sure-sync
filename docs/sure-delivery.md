@@ -95,16 +95,45 @@ decides what happens next.
 
 ## Results
 
+**Principle:** `failed` means a later run may send the transaction again, so it
+needs positive evidence that nothing was written. Every other response from
+the server is a sticky `ambiguous`, which is resolved by reconciliation and
+never by an automatic re-POST.
+
 `create_idempotent(transaction, external_id)` sends one request and returns a
 `CreationResult`:
 
-| status      | meaning                                                         |
+| status      | when                                                            |
 |-------------|-----------------------------------------------------------------|
 | `created`   | 201 and the evidence matches; `remote_id` is set                |
 | `existing`  | 200 and the evidence matches; `is_duplicate=True`, `remote_id` set |
 | `review`    | 200 or 201 whose evidence does not match; `code`, `remote_id` and `mismatched_fields` are set |
-| `ambiguous` | may or may not have been applied (see below)                    |
-| `failed`    | definitely not applied; see `code`                              |
+| `failed`    | nothing was written: a connect failure (`sure_api_error:connection`); 401, 403 or 422 carrying Sure's own error body (`sure_api_error:<status>`); a local refusal (`invalid_transaction`, `sure_idempotency_unsupported:probe`) |
+| `ambiguous` | everything else: a read timeout, a connection lost after connecting, any 3xx, 429, any other 4xx, a 401/403/422 without Sure's error body, any 5xx, a 2xx other than 200/201, and an unreadable 200/201 |
+
+### Which 4xx count as failed
+
+Only statuses that Sure's create action (we-promise/sure `main`) produces
+before anything is written count as failed. The response must also show it
+came from Sure: `Content-Type: application/json`, and a JSON object whose
+`error` is the code Sure renders for that status. An intermediary's page with
+the same status is `ambiguous`.
+
+| status | `error`              | evidence (`app/controllers/api/v1/`) |
+|--------|----------------------|--------------------------------------|
+| 401    | `unauthorized`       | before_action `authenticate_request!` (`base_controller.rb` 50, 78–82, 135–146, 199–202). A `DoorkeeperError` raised inside `create` hits its catch-all instead (a 500). |
+| 403    | `insufficient_scope` | before_action `ensure_write_scope` (`transactions_controller.rb` 14, 306–308; `base_controller.rb` 223–244). |
+| 422    | `validation_failed`  | Every 422 in `create` is rendered before `@entry.save`, or after it returned false and rolled back (`transactions_controller.rb` 73–80, 82–89, 97–101, 115–119). Also the `set_user_modified` before_action (20, 323–325; `base_controller.rb` 67, 332–334), and a key held by a non-transaction entry (480–487), which is reached from the lookup at 93 or after a `RecordNotUnique` rollback (122–124) and so is never an entry this request saved. Nothing after a successful save renders a 422: errors there hit the catch-all (128–135), a 500. |
+
+These look like pre-write errors but are `ambiguous`:
+
+- **404:** the account lookup at line 91 raises `RecordNotFound` inside
+  `create`, and the catch-all turns it into a 500. A 404 therefore does not
+  come from this action.
+- **400:** `ParameterMissing` is raised only inside `create`, so it is also a
+  500.
+- **429:** ambiguous by policy (see below), even though Sure's own rate limiter
+  is a before_action (`base_controller.rb` 55, 156–190).
 
 If the probe has not confirmed support, nothing is sent and the call returns
 `failed` with `code = sure_idempotency_unsupported:probe`. Local validation
@@ -135,12 +164,16 @@ error counts as ambiguous instead. The delay doubles from `backoff`, or
 `backoff` can be a callable. If connect failures use up `attempts`, the
 result is `failed:sure_api_error:connection`.
 
-These outcomes are **terminal ambiguous**. Delivery stops with `ambiguous` and
-nothing more is posted:
+Everything other than a connect failure is terminal. These outcomes end
+delivery as **ambiguous**, and nothing more is posted:
 
 - a read timeout;
 - a connection lost after connecting;
+- any **3xx**: redirects are not followed, so nothing is forwarded, but the
+  origin may have processed the POST before redirecting (303 See Other, RFC
+  9110 §15.4.4);
 - a **429**;
+- any other 4xx, and a 401/403/422 without Sure's error body;
 - any 5xx, including 503;
 - a 2xx other than 200 or 201;
 - a 200 or 201 without a readable body or `id`.
@@ -167,20 +200,19 @@ should cap. Parsing never raises.
 A 429 on the probe GET is read-only. It gives an uncached False, and a later
 call probes again.
 
-These outcomes are **terminal failures** and are not retried:
+These outcomes are **terminal failures**. They are not retried in this run,
+and a future run may send the transaction again:
 
-- any 3xx, as `sure_api_error:<status>`; the request was not processed at
-  this origin;
-- a 4xx other than 429;
+- 401, 403 or 422 carrying Sure's error body (see the table above);
 - a local validation failure (`invalid_transaction`);
 - a refusal by the probe (`sure_idempotency_unsupported:probe`).
 
 A review is terminal too.
 
 Ambiguity is sticky. Once any attempt is ambiguous, the final state is
-`ambiguous` whatever follows (`final_delivery_state`). A 401, 403 or 404
-cannot prove an earlier attempt was not committed, because Sure checks those
-before the key lookup. Resolving an ambiguous delivery is the caller's
+`ambiguous` whatever follows (`final_delivery_state`). A later 401, 403 or
+422 could not prove an earlier attempt was not committed: Sure checks
+authorization before the key lookup. Resolving an ambiguous delivery is the caller's
 decision (#5), for example reconciliation or an operator. It is not an
 automatic re-POST.
 

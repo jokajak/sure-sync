@@ -130,6 +130,56 @@ def _expected_entry_amount(transaction: Transaction):
     return amount
 
 
+# Statuses Sure's create endpoint produces only before anything is written,
+# with the ``error`` code it renders for each (we-promise/sure main,
+# app/controllers/api/v1/{base,transactions}_controller.rb):
+#
+# 401 "unauthorized": before_action authenticate_request! (base :50, :78-82,
+#     render_unauthorized :199-202, API-key path :135-146). A DoorkeeperError
+#     raised inside create is caught by create's own catch-all (a 500).
+# 403 "insufficient_scope": before_action ensure_write_scope
+#     (transactions :14, :306-308; base authorize_scope! :223-244).
+# 422 "validation_failed": every 422 in create returns before @entry.save,
+#     or after it returned false (rolled back): transactions :73-80, :82-89,
+#     :97-101, :115-119; the set_user_modified before_action via
+#     InvalidFilterError (transactions :20, :323-325; base :67, :332-334);
+#     and an external_id held by a non-transaction entry (:480-487, reached
+#     from the lookup at :93 or after a RecordNotUnique rollback at
+#     :122-124, i.e. never for an entry this request saved). Nothing after a
+#     successful save renders a 422: errors there hit the catch-all rescue
+#     (:128-135), a 500.
+#
+# Not listed, so ambiguous: 404 (the account lookup at :91 raises
+# RecordNotFound inside create, where the catch-all turns it into a 500, so a
+# 404 does not come from this action) and 400 (ParameterMissing is only
+# raised inside create, also a 500). 429 is ambiguous by policy (_attempt).
+SURE_NO_WRITE_ERRORS = {
+    401: "unauthorized",
+    403: "insufficient_scope",
+    422: "validation_failed",
+}
+
+
+def _is_sure_no_write_error(response) -> bool:
+    """True only for a SURE_NO_WRITE_ERRORS status with Sure's own error body.
+
+    The body must be a JSON object, sent as ``application/json``, whose
+    ``error`` is the code Sure renders for that status, so an intermediary's
+    page with the same status is not taken as evidence.
+    """
+    expected = SURE_NO_WRITE_ERRORS.get(response.status_code)
+    if expected is None:
+        return False
+    content_type = response.headers.get("Content-Type", "")
+    if content_type.split(";", 1)[0].strip().lower() != "application/json":
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and payload.get("error") == expected
+
+
 def _evidence_mismatches(payload: dict, transaction: Transaction) -> list[str]:
     """Names of the fixed fields whose returned value differs from the request.
 
@@ -536,19 +586,21 @@ class TransactionsClient:
             )
             return result, None
         if 300 <= status <= 399:
-            # Not followed, so not processed at the configured origin.
-            return _failed(code), None
+            # Not followed, so nothing is forwarded, but the origin may have
+            # processed the POST before redirecting (e.g. 303 See Other).
+            return _ambiguous(code), None
         if 500 <= status <= 599:
             # Sure's create rescues every error as a 500, including errors
             # raised after the entry was saved: the write may have happened.
             log_sensitive(f"Idempotent create server error {status}: {response.text}")
             return _ambiguous(code), None
         if status not in (200, 201):
-            if 200 <= status <= 299:
-                return _ambiguous(code), None
-            # 4xx validation / authorization / not found: not applied.
             log_sensitive(f"Idempotent create rejected {status}: {response.text}")
-            return _failed(code), None
+            if _is_sure_no_write_error(response):
+                return _failed(code), None
+            # Anything else may come from an intermediary, or from a path
+            # that does not prove nothing was written.
+            return _ambiguous(code), None
 
         try:
             payload = response.json()

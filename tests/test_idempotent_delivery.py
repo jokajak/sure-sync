@@ -82,7 +82,16 @@ def _response(request, status, body=None, headers=None):
     response = requests.Response()
     response.status_code = status
     response.encoding = "utf-8"
-    response._content = b"" if body is None else json.dumps(body).encode()
+    if body is None:
+        response._content = b""
+    elif isinstance(body, str):
+        # An intermediary's page (proxy, load balancer).
+        response._content = body.encode()
+        response.headers["Content-Type"] = "text/html"
+    else:
+        # Rails' render json: sets this content type.
+        response._content = json.dumps(body).encode()
+        response.headers["Content-Type"] = "application/json; charset=utf-8"
     response._content_consumed = True
     response.headers.update(headers or {})
     response.request = request
@@ -155,10 +164,15 @@ class IdempotentSure:
         if fault == "read_timeout_before":
             raise requests.ReadTimeout("synthetic timeout")
         if isinstance(fault, tuple) and fault[0] == "status":
-            _kind, status, headers = fault
-            return _response(request, status, {"error": "x"}, headers)
+            # ("status", code, headers[, body]): answered without processing.
+            status, headers = fault[1], fault[2]
+            body = fault[3] if len(fault) > 3 else {"error": "x"}
+            return _response(request, status, body, headers)
         status, body = self.create(payload["transaction"])
         # Faults that happen after the controller committed.
+        if isinstance(fault, tuple) and fault[0] == "after":
+            # ("after", code, headers): processed, then answered with code.
+            return _response(request, fault[1], {"error": "x"}, fault[2])
         if fault == "read_timeout":
             raise requests.ReadTimeout("synthetic timeout after commit")
         if fault == "reset":
@@ -683,16 +697,121 @@ def test_callable_backoff(client, sure, fake_time):
 # -- redirects ---------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("status", [301, 302, 307, 308])
-def test_redirect_is_not_followed_or_retried(client, sure, fake_time, status):
-    location = {"Location": "https://elsewhere.invalid/api/v1/transactions"}
-    sure.faults = [("status", status, location)]
+FOREIGN = {"Location": "https://elsewhere.invalid/api/v1/transactions"}
+
+
+def _only_configured_origin(sure):
+    assert {host for host, _method, _key in sure.requests} == {"sure.invalid"}
+    assert all(key for _host, _method, key in sure.requests)
+
+
+def test_303_after_processing_is_ambiguous_and_not_forwarded(client, sure, fake_time):
+    # RFC 9110 15.4.4: the POST may be processed before a 303 See Other.
+    sure.faults = [("after", 303, FOREIGN)]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3)
+    assert result.state == "ambiguous"
+    assert result.attempts == 1
+    assert len(sure.posts) == 1
+    assert len(sure.keyed_entries()) == 1  # it was written
+    assert fake_time.sleeps == []
+    _only_configured_origin(sure)
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_redirect_is_ambiguous_not_followed_or_retried(client, sure, fake_time, status):
+    sure.faults = [("status", status, FOREIGN)]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3)
+    assert result.state == "ambiguous"
+    assert result.attempts == 1
+    assert len(sure.posts) == 1
+    assert fake_time.sleeps == []
+    _only_configured_origin(sure)
+
+
+@pytest.mark.parametrize("status", [301, 307, 308])
+def test_redirect_after_a_connect_retry_stays_ambiguous(client, sure, status):
+    sure.faults = ["connect_timeout", ("status", status, FOREIGN)]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=5)
+    assert result.state == "ambiguous"
+    assert result.attempts == 2
+    _only_configured_origin(sure)
+
+
+# -- 4xx: failed only with Sure's own pre-write evidence -----------------------
+
+SURE_NO_WRITE = {
+    401: {"error": "unauthorized", "message": "Access token or API key is invalid"},
+    403: {"error": "insufficient_scope", "message": "requires the 'write' scope"},
+    422: {"error": "validation_failed", "message": "Unknown tag id"},
+}
+
+
+@pytest.mark.parametrize("status", sorted(SURE_NO_WRITE))
+def test_sure_pre_write_error_is_failed(client, sure, fake_time, status):
+    sure.faults = [("status", status, {}, SURE_NO_WRITE[status])]
     result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3)
     assert result.state == f"failed:sure_api_error:{status}"
     assert result.attempts == 1
+    assert len(sure.posts) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<html><body>Unauthorized</body></html>",
+        {"message": "no error key"},
+        {"error": "something_else"},
+        ["validation_failed"],
+    ],
+    ids=["html", "no-error-key", "other-code", "not-an-object"],
+)
+@pytest.mark.parametrize("status", sorted(SURE_NO_WRITE))
+def test_pre_write_status_without_sures_shape_is_ambiguous(client, sure, status, body):
+    sure.faults = [("status", status, {}, body)]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3)
+    assert result.state == "ambiguous"
+    assert len(sure.posts) == 1
+
+
+def test_sure_shape_with_a_non_json_content_type_is_ambiguous(client, sure):
+    sure.faults = [
+        ("status", 422, {}, json.dumps({"error": "validation_failed"})),
+    ]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID)
+    assert result.state == "ambiguous"
+
+
+@pytest.mark.parametrize("status", [400, 404, 405, 408, 409, 410, 413, 415, 418])
+def test_other_4xx_is_ambiguous(client, sure, fake_time, status):
+    sure.faults = [("status", status, {}, {"error": "bad_request"})]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3)
+    assert result.state == "ambiguous"
+    assert result.attempts == 1
+    assert len(sure.posts) == 1
     assert fake_time.sleeps == []
-    assert {host for host, _method, _key in sure.requests} == {"sure.invalid"}
-    assert all(key for _host, _method, key in sure.requests)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        ("status", 401, {}, SURE_NO_WRITE[401]),
+        ("status", 403, {}, SURE_NO_WRITE[403]),
+        ("status", 422, {}, SURE_NO_WRITE[422]),
+        ("status", 405, {}, {"error": "x"}),
+        ("status", 409, {}, {"error": "x"}),
+        ("status", 413, {}, "<html>too large</html>"),
+        ("status", 303, FOREIGN),
+    ],
+    ids=["401", "403", "422", "405", "409", "413", "303"],
+)
+def test_ambiguity_is_sticky_before_each_outcome(client, sure, fault):
+    # Once an attempt is ambiguous nothing more is posted, so a later
+    # outcome cannot turn the delivery into a (retryable) failure.
+    sure.faults = ["read_timeout", fault]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=3)
+    assert result.state == "ambiguous"
+    assert len(sure.posts) == 1
+    assert sure.faults == [fault]  # never consumed
 
 
 def test_stub_follows_redirects_when_allowed(sure):
