@@ -3,3 +3,5 @@ account-mapping.yml
 __pycache__/
 *.log
 data
+build/
+*.egg-info/

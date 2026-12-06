@@ -6,6 +6,7 @@ import json
 import runpy
 import sqlite3
 import time
+from contextlib import contextmanager
 from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
@@ -14,15 +15,14 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import requests
 from fastapi.testclient import TestClient
-from sqlmodel import create_engine
+from sqlalchemy import text
 
 from core import config, db
 from core.clients.api_client import ApiClient
-from core.services import account_service, transaction_service
 
 ROOT = Path(__file__).resolve().parents[1]
 API_URL = "https://sure.invalid/api/v1"
-API_KEY = "synthetic-test-key"
+TEST_API_KEY = "synthetic-test-key"
 REMOTE_ACCOUNT = "synthetic-sure-account"
 MAPPING = {
     "sure_account_id": REMOTE_ACCOUNT,
@@ -43,7 +43,7 @@ class StubSure:
     def send(self, request):
         url = urlsplit(request.url)
         assert url.netloc == "sure.invalid"
-        assert request.headers["X-Api-Key"] == API_KEY
+        assert request.headers["X-Api-Key"] == TEST_API_KEY
         if request.method == "GET" and url.path == "/api/v1/accounts":
             result = {"accounts": [{"id": REMOTE_ACCOUNT, "name": "Example Checking"}]}
         elif request.method == "GET" and url.path == "/api/v1/transactions":
@@ -106,7 +106,7 @@ class StubSure:
 
 
 @pytest.fixture
-def ingest(request, monkeypatch, tmp_path):
+def ingest_setup(request, monkeypatch, tmp_path):
     consume = tmp_path / "incoming"
     consume.mkdir()
     data = tmp_path / "data"
@@ -123,7 +123,7 @@ def ingest(request, monkeypatch, tmp_path):
         legacy.close()
     monkeypatch.setenv("DATABASE_URL", database_url)
     settings = {
-        "API_KEY": API_KEY,
+        "API_KEY": TEST_API_KEY,
         "API_URL": API_URL,
         "CONSUME_PATH": str(consume),
         "DATA_PATH": str(data),
@@ -133,15 +133,6 @@ def ingest(request, monkeypatch, tmp_path):
     for name, value in settings.items():
         monkeypatch.setenv(name, value)
         monkeypatch.setattr(config, name, value)
-    # The migration-capable DB resolves the engine from DATABASE_URL. On
-    # pre-migration releases, the engine and path are captured at import time.
-    if hasattr(db, "get_engine"):
-        engine = db.get_engine()
-    else:
-        engine = create_engine(database_url)
-        monkeypatch.setattr(db, "DB_PATH", str(database_path))
-        for module in (db, account_service, transaction_service):
-            monkeypatch.setattr(module, "engine", engine)
     monkeypatch.chdir(ROOT)
     monkeypatch.syspath_prepend(str(ROOT / "worker"))
     processor = import_module("processors.ofx_processor")
@@ -154,9 +145,6 @@ def ingest(request, monkeypatch, tmp_path):
         return sure.send(request)
 
     monkeypatch.setattr(requests.sessions.Session, "send", send)
-
-    web = import_module("web.app")
-    monkeypatch.setattr(web, "api_client", ApiClient(API_URL, API_KEY))
 
     # Exercise startup, the initial inbox scan, and graceful teardown without
     # waiting for a real watcher or introducing a race with a polling thread.
@@ -185,11 +173,24 @@ def ingest(request, monkeypatch, tmp_path):
     monkeypatch.setattr("watchdog.observers.polling.PollingObserver", OneShotObserver)
     monkeypatch.setattr(time, "sleep", sleep)
 
-    try:
+    @contextmanager
+    def dashboard():
+        web = import_module("web.app")
+        monkeypatch.setattr(web, "api_client", ApiClient(API_URL, TEST_API_KEY))
         with TestClient(web.app) as client:
-            yield consume, data, sure, client
+            yield client
+
+    try:
+        yield consume, data, sure, dashboard
     finally:
-        engine.dispose()
+        db.get_engine().dispose()
+
+
+@pytest.fixture
+def ingest(ingest_setup):
+    consume, data, sure, dashboard = ingest_setup
+    with dashboard() as client:
+        yield consume, data, sure, client
 
 
 def statement(path, *entries):
@@ -230,6 +231,23 @@ def start_worker():
 
 def metrics(data):
     return json.loads((data / "stats.json").read_text())["metrics"]
+
+
+def test_fresh_worker_initializes_database_before_dashboard(ingest_setup):
+    _, data, sure, dashboard = ingest_setup
+    assert not data.exists()
+
+    start_worker()
+
+    assert (data / "sure-sync.db").is_file()
+    assert metrics(data) == {"processed": 0, "success": 0, "failed": 0}
+    assert sure.delivered == []
+    with db.get_engine().connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version"))
+        assert connection.scalar(text("SELECT count(*) FROM account")) == 0
+
+    with dashboard() as client:
+        assert map_account(client) is not None
 
 
 def test_worker_ingests_mapped_ofx_and_dashboard_can_read_it(ingest):
@@ -318,7 +336,7 @@ def test_two_identical_purchases_with_distinct_fitids_are_delivered(ingest):
     assert not any(tx["is_duplicate"] for tx in rows)
 
 
-@pytest.mark.parametrize("ingest", ["legacy-database"], indirect=True)
+@pytest.mark.parametrize("ingest_setup", ["legacy-database"], indirect=True)
 def test_worker_on_migrated_legacy_database_stores_exact_amounts(ingest):
     consume, data, sure, client = ingest
     # The legacy fixture already holds one (stale) mapping, id 5.
@@ -395,3 +413,39 @@ def test_reimport_after_legacy_wrong_sign_post_needs_review(ingest):
     assert (review["amount"], review["nature"]) == ("25.67", "income")
     assert not review["is_successful"] and not review["is_duplicate"]
     assert review["message"] == "review needed: legacy opposite-sign candidate"
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=IdenticalPurchaseDropped,
+    reason="Issue #6: overlapping files underdeliver identical occurrences",
+)
+def test_identical_purchase_counts_across_overlapping_exports(ingest):
+    consume, data, sure, client = ingest
+    map_account(client)
+    sent_by_export = []
+    for export, count in enumerate((2, 2, 3), start=1):
+        source = consume / f"export-{export}.ofx"
+        statement(
+            source,
+            *(
+                (f"purchase-{n}", 5, "DEBIT", "-5.00", "Example Cafe")
+                for n in range(1, count + 1)
+            ),
+        )
+        original = source.read_bytes()
+        before = len(sure.delivered)
+        start_worker()
+        sent_by_export.append(len(sure.delivered) - before)
+        assert not source.exists()
+        # Check this import was archived. Preserving same-date archive
+        # entries across imports is a separate requirement (#16).
+        assert any(
+            saved.read_bytes() == original
+            for saved in (consume / "processed").rglob("*.ofx")
+        )
+        assert metrics(data) == {"processed": export, "success": export, "failed": 0}
+
+    if sent_by_export == [1, 0, 0]:
+        raise IdenticalPurchaseDropped("Sure received one of three distinct purchases")
+    assert sent_by_export == [2, 0, 1]
