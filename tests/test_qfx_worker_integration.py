@@ -1,6 +1,6 @@
 """Run the real worker against a synthetic Sure HTTP transport."""
 
-from decimal import Decimal
+import stat
 from pathlib import Path
 
 import pytest
@@ -35,7 +35,7 @@ FIXTURES = Path(__file__).parent / "fixtures" / "qfx"
             "000001234",
             "2026-03-15",
             "USD",
-            Decimal("27.65"),
+            "27.65",
             "income",
         ),
         (
@@ -45,7 +45,7 @@ FIXTURES = Path(__file__).parent / "fixtures" / "qfx"
             "000004321",
             "2026-03-17",
             "CAD",
-            Decimal("12.34"),
+            "12.3400",
             "expense",
         ),
     ],
@@ -56,13 +56,14 @@ def test_worker_delivers_and_archives_qfx(
     consume, data, sure, dashboard = ingest_setup
     payload = (FIXTURES / fixture).read_bytes()
     if fixture == "legacy-bank.qfx":
-        # Use a conventional credit representable by both the current
-        # legacy transport and the eventual exact-money transport.
-        payload = payload.replace(b"<TRNTYPE>DEBIT", b"<TRNTYPE>CREDIT").replace(
+        # A positive amount labelled DEP is still income; the amount's
+        # sign, not a bank's TRNTYPE spelling, governs the Sure payload.
+        payload = payload.replace(b"<TRNTYPE>DEBIT", b"<TRNTYPE>DEP").replace(
             b"-90071992547409.1234", b"27.65"
         )
     source = consume / filename
     source.write_bytes(payload)
+    source.chmod(0o644)
 
     with dashboard() as client:
         response = client.post(
@@ -73,11 +74,31 @@ def test_worker_delivers_and_archives_qfx(
         assert response.json()["success"]
 
         start_worker()
+        (record,) = client.get("/api/transactions").json()
+        assert record["amount"] == amount
+        assert record["nature"] == nature
+        assert record["is_successful"]
 
-    assert metrics(data) == {"processed": 1, "success": 1, "failed": 0}
+        (archived,) = (consume / "processed").rglob(f"*{source.suffix}")
+        assert archived.read_bytes() == payload
+        assert stat.S_IMODE(archived.stat().st_mode) == 0o600
+
+        # Reimporting the same source targets the same archive date range.
+        # The first archive inode and original bytes must remain intact.
+        previous_inode = archived.stat().st_ino
+        source.write_bytes(payload)
+        source.chmod(0o644)
+        start_worker()
+
+    assert metrics(data) == {"processed": 2, "success": 2, "failed": 0}
     assert not source.exists()
-    (archived,) = (consume / "processed").rglob(f"*{source.suffix}")
-    assert archived.read_bytes() == payload
+    archived_files = set((consume / "processed").rglob(f"*{source.suffix}"))
+    assert len(archived_files) == 2
+    assert archived in archived_files
+    assert archived.stat().st_ino == previous_inode
+    for archived_file in archived_files:
+        assert archived_file.read_bytes() == payload
+        assert stat.S_IMODE(archived_file.stat().st_mode) == 0o600
     assert not list((consume / "failed").rglob("*.qfx"))
     assert sure.lookups[0]["account_ids[]"] == [REMOTE_ACCOUNT]
     assert sure.lookups[0]["start_date"] == [date]
@@ -86,6 +107,5 @@ def test_worker_delivers_and_archives_qfx(
     assert remote["account_id"] == REMOTE_ACCOUNT
     assert remote["date"] == date
     assert remote["currency"].upper() == currency
-    # Leave the wire sign convention and lossless storage to #43's tests.
-    assert Decimal(str(remote["amount"])).copy_abs() == amount
+    assert remote["amount"] == amount
     assert remote["nature"] == nature

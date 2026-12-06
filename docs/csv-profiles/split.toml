@@ -1,0 +1,11 @@
+name = "synthetic-split"
+version = 1
+date_format = "%Y-%m-%d"
+date_column = "Date"
+description_column = "Details"
+currency_column = "CCY"
+debit_column = "Paid Out"
+credit_column = "Paid In"
+delimiter = ";"
+skip_lines = 1
+decimal_separator = ","
