@@ -3,13 +3,17 @@ import os
 import shutil
 from datetime import datetime
 
-from core.helpers.logger import log
+from core.helpers.labels import file_label
+from core.helpers.logger import log, log_sensitive
 
 
 def move(src_path, dest_path):
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     shutil.move(src_path, dest_path)
-    log(f"Moved {os.path.basename(src_path)} to {dest_path}")
+    # File names and archive paths (bank/account names, dates) only go to the
+    # sensitive log; the default line carries the opaque file label.
+    log(f"file.archived file={file_label(src_path)}")
+    log_sensitive(f"Moved {src_path} to {dest_path}")
 
 
 DEFAULT_UMASK = 0o077
@@ -47,7 +51,8 @@ def write_json(file_path: str, data: dict):
         except OSError:
             pass
     except Exception as e:
-        log(f"Error writing JSON to {file_path}: {e}")
+        log(f"json.write_failed error={type(e).__name__}")
+        log_sensitive(f"Error writing JSON to {file_path}: {e}")
         raise e
 
 
@@ -59,7 +64,8 @@ def read_json(file_path: str) -> dict:
         with open(file_path, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception as e:
-        log(f"Error reading JSON from {file_path}: {e}")
+        log(f"json.read_failed error={type(e).__name__}")
+        log_sensitive(f"Error reading JSON from {file_path}: {e}")
         return {}
 
 

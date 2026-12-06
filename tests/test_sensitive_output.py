@@ -85,7 +85,10 @@ def test_successful_import_logs_only_event_codes_by_default(ingest, capsys):
     _assert_absent(surfaces)
     out = surfaces["stdout"]
     assert "txn.create ok" in out
-    assert "file.processed transactions=1 created=1 duplicates=0" in out
+    assert re.search(
+        r"file\.processed file=ofx#[0-9a-f]{4}-[0-9a-f]{4} transactions=1 created=1 duplicates=0",
+        out,
+    )
     # Sure account ids are masked too.
     assert REMOTE_ACCOUNT not in out
     stats = json.loads(surfaces["/api/stats"])
@@ -143,7 +146,7 @@ def test_unmapped_account_failure_stores_category_only(ingest, capsys):
     _assert_absent(surfaces)
     stats = json.loads(surfaces["/api/stats"])
     assert stats["last_error"].startswith("unmapped_account")
-    assert re.fullmatch(r"ofx#[0-9a-f]{8}", stats["last_file"])
+    assert re.fullmatch(r"ofx#[0-9a-f]{4}-[0-9a-f]{4}", stats["last_file"])
     assert "error=unmapped_account" in surfaces["stdout"]
 
 
@@ -278,6 +281,62 @@ ORDINARY_NAME = "Alice Smith checking 2024-03 1234.56.ofx"
 ORDINARY_PARTS = ("Alice", "Smith", "checking", "2024-03", "1234.56")
 
 
+_LABEL_IN_LOG_RE = re.compile(
+    r"file=((?:ofx|qfx|qbo|csv|file)#[0-9a-f]{4}-[0-9a-f]{4})"
+)
+
+
+@pytest.mark.parametrize("outcome", ["success", "unmapped", "parse_error"])
+def test_ordinary_file_name_never_reaches_default_output(ingest, capfd, outcome):
+    """stdout/stderr, stats.json and /api/stats carry only the opaque label."""
+    consume, data, sure, client = ingest
+    if outcome != "unmapped":
+        map_account(client)
+    amount = f"-{AMOUNT}xyz" if outcome == "parse_error" else f"-{AMOUNT}"
+    statement(consume / ORDINARY_NAME, ("p-1", 5, "DEBIT", amount, PAYEE))
+    capfd.readouterr()
+
+    start_worker()
+
+    archived = list(
+        (consume / ("processed" if outcome == "success" else "failed")).rglob("*")
+    )
+    archived_files = [p for p in archived if p.is_file()]
+    assert len(archived_files) == 1
+    archive_path = archived_files[0]
+    captured = capfd.readouterr()
+    stats_json = (data / "stats.json").read_text()
+    api = client.get("/api/stats").text
+    surfaces = {
+        "stdout": captured.out,
+        "stderr": captured.err,
+        "stats.json": stats_json,
+        "/api/stats": api,
+    }
+    forbidden = (
+        SECRETS
+        + ORDINARY_PARTS
+        + (
+            str(archive_path),
+            str(archive_path.parent),
+            archive_path.name,
+        )
+    )
+    _assert_absent(surfaces, forbidden)
+
+    stats_label = json.loads(api)["last_file"]
+    assert re.fullmatch(r"ofx#[0-9a-f]{4}-[0-9a-f]{4}", stats_label)
+    log_labels = set(_LABEL_IN_LOG_RE.findall(captured.out))
+    assert log_labels == {stats_label}
+    events = ["file.processing", "file.archived"]
+    if outcome != "parse_error":
+        events.append("file.parsed")
+    for event in events:
+        assert f"{event} file={stats_label}" in captured.out
+    final = "file.processed" if outcome == "success" else "file.failed"
+    assert f"{final} file={stats_label}" in captured.out
+
+
 @pytest.mark.parametrize("mapped", [True, False])
 def test_ordinary_file_name_never_reaches_stats(ingest, capsys, mapped):
     consume, data, sure, client = ingest
@@ -291,7 +350,7 @@ def test_ordinary_file_name_never_reaches_stats(ingest, capsys, mapped):
     surfaces.pop("stdout")
     _assert_absent(surfaces, SECRETS + ORDINARY_PARTS)
     stats = json.loads(surfaces["/api/stats"])
-    assert re.fullmatch(r"ofx#[0-9a-f]{8}", stats["last_file"])
+    assert re.fullmatch(r"ofx#[0-9a-f]{4}-[0-9a-f]{4}", stats["last_file"])
     assert stats["metrics"]["failed"] == (0 if mapped else 1)
 
 
@@ -300,7 +359,7 @@ def test_ordinary_file_name_never_reaches_stats(ingest, capsys, mapped):
     [
         (ORDINARY_NAME, "parse_error: Alice paid 99.99"),
         ("statement_Alice_99.99.ofx", "unmapped_account: Alice Smith 99.99"),
-        ("ofx#3f9a2c1b Alice", "sure_api_error:500 Alice paid 99.99"),
+        ("ofx#3f9a-2c1b Alice", "sure_api_error:500 Alice paid 99.99"),
         ("Alice.ofx", "unsupported_file: Alice paid 99.99"),
         ("Alice", "parse_errorAlice 99.99"),
     ],
@@ -407,7 +466,7 @@ def test_classify_error_drops_unsafe_safe_messages():
 
 def test_file_label_is_opaque_and_stable_within_run():
     label = file_label(ORDINARY_NAME)
-    assert re.fullmatch(r"ofx#[0-9a-f]{8}", label)
+    assert re.fullmatch(r"ofx#[0-9a-f]{4}-[0-9a-f]{4}", label)
     assert file_label(ORDINARY_NAME) == label
     assert file_label("Bob.ofx") != label
     assert file_label("Alice 99.99.QFX").startswith("qfx#")
@@ -421,14 +480,16 @@ def test_file_label_is_opaque_and_stable_within_run():
     [
         (None, "-"),
         ("-", "-"),
-        ("ofx#3f9a2c1b", "ofx#3f9a2c1b"),
-        ("file#00000000", "file#00000000"),
-        ("ofx#3F9A2C1B", LEGACY_FILE),
-        ("ofx#3f9a2c1", LEGACY_FILE),
-        ("ofx#3f9a2c1b0", LEGACY_FILE),
-        ("pdf#3f9a2c1b", LEGACY_FILE),
-        ("ofx#3f9a2c1b Alice", LEGACY_FILE),
-        ("ofx#3f9a2c1b\n", LEGACY_FILE),
+        ("ofx#3f9a-2c1b", "ofx#3f9a-2c1b"),
+        ("file#0000-0000", "file#0000-0000"),
+        ("ofx#3F9A-2C1B", LEGACY_FILE),
+        ("ofx#3f9a-2c1", LEGACY_FILE),
+        ("ofx#3f9a-2c1b0", LEGACY_FILE),
+        ("ofx#3f9a2c1b", LEGACY_FILE),
+        ("ofx#123456-78", LEGACY_FILE),
+        ("pdf#3f9a-2c1b", LEGACY_FILE),
+        ("ofx#3f9a-2c1b Alice", LEGACY_FILE),
+        ("ofx#3f9a-2c1b\n", LEGACY_FILE),
         (ORDINARY_NAME, LEGACY_FILE),
         ("statement_••••1234.ofx", LEGACY_FILE),
         ("legacy_file", LEGACY_FILE),

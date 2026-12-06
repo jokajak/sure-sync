@@ -120,11 +120,18 @@ when `stats.json` is loaded; a known category followed by free text (e.g.
 
 The file name itself is never stored, because bank download names often
 contain people's names, dates, amounts and account numbers. `last_file` is a
-label of the form `<format>#<id>` (e.g. `ofx#3f9a2c1b`): the format is one of
-`ofx`, `qfx`, `qbo`, `csv` or `file`, and the ID is the first 8 hex digits of
-an HMAC-SHA256 of the name under a random key generated at worker start, so
-it is stable within a run but cannot be reversed. Any other value loaded from
-an older `stats.json` is shown as `legacy_file`.
+label of the form `<format>#<id>` (e.g. `ofx#3f9a-2c1b`): the format is one of
+`ofx`, `qfx`, `qbo`, `csv` or `file`, and the ID is the first 8 hex digits
+(in two groups of 4, so log redaction never masks it) of an HMAC-SHA256 of the
+name under a random key generated at worker start, so it is stable within a
+run but cannot be reversed. Any other value loaded from an older `stats.json`
+is shown as `legacy_file`.
+
+Default worker logs use the same label with fixed event codes
+(`file.processing`, `file.parsed`, `file.processed`, `file.failed`,
+`file.archived`, `account.unmapped`), so a log line can be matched to the
+dashboard. File names and archive paths, which contain bank/account names
+and dates, are only logged with `LOG_SENSITIVE=true`.
 
 ## Archive paths
 
