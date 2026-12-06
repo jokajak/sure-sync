@@ -1,0 +1,6 @@
+target-version = "py312"
+
+[lint]
+# Syntax and common errors, Pyflakes (including unused imports), import
+# ordering, and flake8-bugbear. Formatting is handled separately.
+select = ["E4", "E7", "E9", "F", "I", "B"]

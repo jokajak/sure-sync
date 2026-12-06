@@ -6,3 +6,4 @@ uvicorn
 sqlmodel
 jinja2
 watchdog
+alembic>=1.13,<2
