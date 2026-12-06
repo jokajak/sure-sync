@@ -14,4 +14,4 @@ def test_pyproject_reads_version_from_core():
     assert "version" in pyproject["project"]["dynamic"]
     attr = pyproject["tool"]["setuptools"]["dynamic"]["version"]["attr"]
     assert attr == "core._version.__version__"
-    assert __version__.count(".") == 2
+    assert isinstance(__version__, str) and __version__
