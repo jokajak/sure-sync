@@ -1,8 +1,10 @@
+import re
+
 from core.helpers.logger import log, log_sensitive
 from core.helpers.redact import mask_account
-import re
-from core.models.transaction import Transaction
 from core.models.creation_result import CreationResult
+from core.models.transaction import Transaction
+
 
 class TransactionsClient:
     def __init__(self, base_client):
@@ -16,7 +18,7 @@ class TransactionsClient:
 
         page = 1
         per_page = params.get("per_page", 100)
-        
+
         all_transactions = []
 
         while True:
@@ -37,22 +39,24 @@ class TransactionsClient:
     def parse_amount(self, amount_str):
         # Remove currency symbols and delimiters, handle both "." and "," as decimal separators
         # Example: "$1,234.56" -> 1234.56, "1.234,56 €" -> 1234.56
-        cleaned = re.sub(r'[^\d,.\-]', '', amount_str)
+        cleaned = re.sub(r"[^\d,.\-]", "", amount_str)
         # If both ',' and '.' present, assume ',' is thousands and '.' is decimal (US style)
-        if ',' in cleaned and '.' in cleaned:
-            if cleaned.find(',') < cleaned.find('.'):
-                cleaned = cleaned.replace(',', '')
+        if "," in cleaned and "." in cleaned:
+            if cleaned.find(",") < cleaned.find("."):
+                cleaned = cleaned.replace(",", "")
             else:
-                cleaned = cleaned.replace('.', '').replace(',', '.')
+                cleaned = cleaned.replace(".", "").replace(",", ".")
         # If only ',' present, treat as decimal (EU style)
-        elif ',' in cleaned:
-            cleaned = cleaned.replace(',', '.')
+        elif "," in cleaned:
+            cleaned = cleaned.replace(",", ".")
         try:
             return float(cleaned)
         except ValueError:
             return None
 
-    def list_transactions_by_date(self, from_date, to_date, account_ids=None, transaction_type=None):
+    def list_transactions_by_date(
+        self, from_date, to_date, account_ids=None, transaction_type=None
+    ):
         params = {
             "start_date": from_date.strftime("%Y-%m-%d"),
             "end_date": to_date.strftime("%Y-%m-%d"),
@@ -100,28 +104,46 @@ class TransactionsClient:
                 existing_amount = self.parse_amount(existing.get("amount", ""))
 
                 if (
-                    normalize_name(existing.get("name")) == normalize_name(transaction.name)
+                    normalize_name(existing.get("name"))
+                    == normalize_name(transaction.name)
                     and existing.get("currency").upper() == transaction.currency.upper()
                     and existing_amount is not None
                     # and abs(existing_amount - float(transaction.amount)) < 0.01
                 ):
                     return True
-                
+
             if len(transactions) < params["per_page"]:
                 break
 
             page += 1
         return False
-    
+
     def create(self, transaction: Transaction) -> CreationResult:
-        required = [transaction.account_id, transaction.date, transaction.amount, transaction.name]
+        required = [
+            transaction.account_id,
+            transaction.date,
+            transaction.amount,
+            transaction.name,
+        ]
         if not all(required):
-            missing = [n for n, v in zip(("account_id", "date", "amount", "name"), required) if not v]
+            missing = [
+                n
+                for n, v in zip(
+                    ("account_id", "date", "amount", "name"), required, strict=True
+                )
+                if not v
+            ]
             log(f"txn.invalid missing={','.join(missing)}")
             log_sensitive(f"Missing required transaction fields: {required}")
-            return CreationResult(is_successful=False, is_duplicate=False, message="Missing required transaction fields"), 
-            #raise ValueError("Missing required transaction fields")
-        
+            return (
+                CreationResult(
+                    is_successful=False,
+                    is_duplicate=False,
+                    message="Missing required transaction fields",
+                ),
+            )
+            # raise ValueError("Missing required transaction fields")
+
         # checking if the transaction exists
         if self.exists(transaction):
             # Default log: event code + masked account only. Payee, amount
@@ -136,7 +158,9 @@ class TransactionsClient:
                 f"Nature: {transaction.nature}"
             )
 
-            return CreationResult(is_successful=True, is_duplicate=True, message="Duplicate transaction")
+            return CreationResult(
+                is_successful=True, is_duplicate=True, message="Duplicate transaction"
+            )
 
         payload = {"transaction": transaction.to_json()}
         log_sensitive(
@@ -151,5 +175,9 @@ class TransactionsClient:
         response = self.base.post("/transactions", json=payload)
         log(f"txn.create ok account={mask_account(transaction.account_id)}")
         log_sensitive(f"Transaction created: {response}")
-        #return response.get("transaction", response)
-        return CreationResult(is_successful=True, is_duplicate=False, message="Transaction created successfully")
+        # return response.get("transaction", response)
+        return CreationResult(
+            is_successful=True,
+            is_duplicate=False,
+            message="Transaction created successfully",
+        )

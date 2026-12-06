@@ -12,16 +12,19 @@ import os
 
 import pytest
 import requests
-
-from core.helpers.file import archive_file, safe_path_component
-from test_ingest_regressions import (  # noqa: F401  (``ingest`` is a fixture)
+import test_ingest_regressions as regressions
+from test_ingest_regressions import (
     MAPPING,
     REMOTE_ACCOUNT,
-    ingest,
     map_account,
     start_worker,
     statement,
 )
+
+from core.helpers.file import archive_file, safe_path_component
+
+# Re-export the worker/dashboard harness fixture from the regression suite.
+ingest = regressions.ingest
 
 PAYEE = "Example Cafe Unique Payee"
 AMOUNT = "12.34"
@@ -92,7 +95,9 @@ def test_duplicate_logs_only_event_code_by_default(ingest, capsys):
     assert "duplicates=1" in surfaces["stdout"]
 
 
-def test_sensitive_logging_opt_in_shows_transaction_details(ingest, capsys, monkeypatch):
+def test_sensitive_logging_opt_in_shows_transaction_details(
+    ingest, capsys, monkeypatch
+):
     consume, data, sure, client = ingest
     monkeypatch.setenv("LOG_SENSITIVE", "true")
     map_account(client)
@@ -131,7 +136,11 @@ def _fail_lookups(monkeypatch, sure, status=500):
     original = sure.send
 
     def send(request):
-        if request.method == "GET" and "/transactions" in request.url and "search=" in request.url:
+        if (
+            request.method == "GET"
+            and "/transactions" in request.url
+            and "search=" in request.url
+        ):
             response = requests.Response()
             response.status_code = status
             response.reason = "Server Error"
@@ -143,7 +152,9 @@ def _fail_lookups(monkeypatch, sure, status=500):
 
 
 @pytest.mark.parametrize("sensitive", [False, True])
-def test_sure_api_error_keeps_url_query_out_of_stats(ingest, capsys, monkeypatch, sensitive):
+def test_sure_api_error_keeps_url_query_out_of_stats(
+    ingest, capsys, monkeypatch, sensitive
+):
     consume, data, sure, client = ingest
     if sensitive:
         monkeypatch.setenv("LOG_SENSITIVE", "true")

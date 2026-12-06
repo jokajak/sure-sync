@@ -7,6 +7,7 @@ warning is logged once at startup. If only one of the two is set the
 dashboard fails closed (every request is rejected) rather than silently
 running without authentication.
 """
+
 import base64
 import binascii
 import os
@@ -67,8 +68,12 @@ def check_basic_auth(header_value, username: str, password: str) -> bool:
     given_user, sep, given_pass = decoded.partition(":")
     if not sep:
         return False
-    user_ok = secrets.compare_digest(given_user.encode("utf-8"), username.encode("utf-8"))
-    pass_ok = secrets.compare_digest(given_pass.encode("utf-8"), password.encode("utf-8"))
+    user_ok = secrets.compare_digest(
+        given_user.encode("utf-8"), username.encode("utf-8")
+    )
+    pass_ok = secrets.compare_digest(
+        given_pass.encode("utf-8"), password.encode("utf-8")
+    )
     return user_ok and pass_ok
 
 

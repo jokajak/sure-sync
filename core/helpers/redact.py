@@ -11,6 +11,7 @@ Defaults are deliberately conservative:
 * the configured ``API_KEY`` value and any ``X-Api-Key`` header value are
   always scrubbed.
 """
+
 import os
 import re
 
@@ -21,7 +22,9 @@ REDACTED = "[REDACTED]"
 DIGIT_RUN_MIN = 6
 
 _DIGIT_RUN_RE = re.compile(r"(?<!\d)\d{%d,}(?!\d)" % DIGIT_RUN_MIN)
-_URL_RE = re.compile(r"(https?://[^\s?#'\"<>]+)(\?[^\s#'\"<>]*)?(#[^\s'\"<>]*)?", re.IGNORECASE)
+_URL_RE = re.compile(
+    r"(https?://[^\s?#'\"<>]+)(\?[^\s#'\"<>]*)?(#[^\s'\"<>]*)?", re.IGNORECASE
+)
 _API_KEY_HEADER_RE = re.compile(
     r"(x-api-key|api[_-]?key)(['\"]?\s*[:=]\s*['\"]?)([^\s'\",}]+)",
     re.IGNORECASE,
@@ -67,6 +70,7 @@ def _secret_values():
     secrets = set()
     try:
         from core import config
+
         if config.API_KEY:
             secrets.add(config.API_KEY)
     except Exception:  # pragma: no cover - config import must never break logging
@@ -98,6 +102,8 @@ def redact_text(text) -> str:
     if text is None:
         return ""
     out = scrub_secrets(text)
-    out = _URL_RE.sub(lambda m: m.group(1) + ("?" + REDACTED if m.group(2) else ""), out)
+    out = _URL_RE.sub(
+        lambda m: m.group(1) + ("?" + REDACTED if m.group(2) else ""), out
+    )
     out = _DIGIT_RUN_RE.sub(_mask_digits, out)
     return out

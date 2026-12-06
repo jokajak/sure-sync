@@ -6,6 +6,7 @@ string). ``stats.json`` is served by the dashboard at ``/api/stats``, so only
 a fixed category plus explicitly safe context is stored there; full exception
 text goes to ``log_sensitive()`` only.
 """
+
 import requests
 
 UNSUPPORTED_FILE = "unsupported_file"
@@ -43,7 +44,11 @@ def classify_error(error) -> str:
     Never includes the exception's own message unless it is a ``SafeError``.
     """
     if isinstance(error, SafeError):
-        return f"{error.category}: {error.safe_message}" if error.safe_message else error.category
+        return (
+            f"{error.category}: {error.safe_message}"
+            if error.safe_message
+            else error.category
+        )
 
     if isinstance(error, requests.HTTPError):
         status = getattr(getattr(error, "response", None), "status_code", None)
@@ -62,6 +67,7 @@ def classify_error(error) -> str:
         return PARSE_ERROR
     try:
         from ofxparse.ofxparse import OfxParserException
+
         if isinstance(error, OfxParserException):
             return PARSE_ERROR
     except ImportError:  # pragma: no cover - ofxparse is a hard dependency

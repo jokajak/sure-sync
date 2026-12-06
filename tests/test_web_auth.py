@@ -76,7 +76,10 @@ def test_unauthenticated_request_rejected(creds, client):
 def test_wrong_credentials_rejected(creds, client):
     assert client.get("/api/stats", headers=_basic("admin", "nope")).status_code == 401
     assert client.get("/api/stats", headers=_basic("nope", creds[1])).status_code == 401
-    assert client.get("/api/stats", headers={"Authorization": "Basic !!!"}).status_code == 401
+    assert (
+        client.get("/api/stats", headers={"Authorization": "Basic !!!"}).status_code
+        == 401
+    )
 
 
 def test_authenticated_request_allowed(creds, client):

@@ -1,13 +1,16 @@
+import json
 import os
 import shutil
-import json
-from core.helpers.logger import log
 from datetime import datetime
+
+from core.helpers.logger import log
+
 
 def move(src_path, dest_path):
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     shutil.move(src_path, dest_path)
     log(f"Moved {os.path.basename(src_path)} to {dest_path}")
+
 
 DEFAULT_UMASK = 0o077
 
@@ -47,16 +50,18 @@ def write_json(file_path: str, data: dict):
         log(f"Error writing JSON to {file_path}: {e}")
         raise e
 
+
 def read_json(file_path: str) -> dict:
     if not os.path.exists(file_path):
         return {}
-    
+
     try:
         with open(file_path, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception as e:
         log(f"Error reading JSON from {file_path}: {e}")
         return {}
+
 
 _UNSAFE_PATH_CHARS = ("/", "\\", "\x00")
 
@@ -80,7 +85,9 @@ def safe_path_component(value, default: str = "unknown") -> str:
     return text[:128]
 
 
-def archive_file(base_dir, bank_name, account_name, file_name, from_date=None, to_date=None):
+def archive_file(
+    base_dir, bank_name, account_name, file_name, from_date=None, to_date=None
+):
     now = datetime.now()
 
     archive_dir = os.path.join(
@@ -88,7 +95,7 @@ def archive_file(base_dir, bank_name, account_name, file_name, from_date=None, t
         safe_path_component(bank_name),
         safe_path_component(account_name),
         str(now.year),
-        now.strftime("%B")
+        now.strftime("%B"),
     )
 
     # Defence in depth (lexical check): the archive directory must stay
@@ -100,17 +107,11 @@ def archive_file(base_dir, bank_name, account_name, file_name, from_date=None, t
     os.makedirs(archive_dir, exist_ok=True)
 
     if from_date is not None and to_date is not None:
-        date_range = (
-            f"{from_date.strftime('%d%b%Y')}-"
-            f"{to_date.strftime('%d%b%Y')}"
-        )
+        date_range = f"{from_date.strftime('%d%b%Y')}-{to_date.strftime('%d%b%Y')}"
         _, ext = os.path.splitext(file_name)
         new_file_name = f"Transactions {date_range}{ext}"
     else:
         timestamp = now.strftime("%Y%m%d_%H%M%S")
         new_file_name = f"Failed {timestamp} {safe_path_component(os.path.basename(str(file_name)), 'file')}"
 
-    return os.path.join(
-        archive_dir,
-        new_file_name
-    )
+    return os.path.join(archive_dir, new_file_name)

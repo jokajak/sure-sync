@@ -1,21 +1,21 @@
 import os
-from core.helpers.errors import UnmappedAccountError, UnsupportedFileError, classify_error
+
+from core.config import DATA_PATH, FAILED_DIR, PROCESSED_DIR
+from core.helpers.errors import (
+    UnmappedAccountError,
+    UnsupportedFileError,
+    classify_error,
+)
+from core.helpers.file import archive_file, move
 from core.helpers.logger import log, log_sensitive
 from core.helpers.redact import mask_account_key
-from core.services.transaction_service import create_transaction
-from core.services.account_service import upsert_account_sync
 from core.models.transaction import Transaction
-from core.helpers.file import move, archive_file
-from core.config import PROCESSED_DIR, FAILED_DIR, DATA_PATH
+from core.services.account_service import upsert_account_sync
+from core.services.transaction_service import create_transaction
+
 
 class OFXProcessor:
-    def __init__(
-        self,
-        parser,
-        api_client,
-        valid_mappings,
-        stats
-    ):
+    def __init__(self, parser, api_client, valid_mappings, stats):
         self.parser = parser
         self.api_client = api_client
         self.valid_mappings = valid_mappings
@@ -23,10 +23,10 @@ class OFXProcessor:
 
     def process(self, file_path):
         file_name = os.path.basename(file_path)
-        log(f"Processing file: {file_name}") 
+        log(f"Processing file: {file_name}")
 
         account_name = None
-        bank_name = None 
+        bank_name = None
 
         # Processing the data
         try:
@@ -50,29 +50,23 @@ class OFXProcessor:
                     log(f"Account {masked_key} not mapped. Skipping.")
                     raise UnmappedAccountError(f"account {masked_key} is not mapped")
 
-
-                mapped_transactions.append({
-                    "data": data,
-                    "mapping": mapping
-                })
+                mapped_transactions.append({"data": data, "mapping": mapping})
 
             transaction_dates = [
-                item["data"].get("date")
-                for item in mapped_transactions
+                item["data"].get("date") for item in mapped_transactions
             ]
 
             from_date = min(transaction_dates)
             to_date = max(transaction_dates)
 
-            sure_account_ids = list({
-                item["mapping"].sure_account_id
-                for item in mapped_transactions
-            })
+            sure_account_ids = list(
+                {item["mapping"].sure_account_id for item in mapped_transactions}
+            )
 
-            existing_transactions = self.api_client.get_transactions_by_date(
-                from_date=from_date,
-                to_date=to_date,
-                account_ids=list(sure_account_ids)
+            # Result unused today (pre-existing); the lookup is kept so request
+            # behaviour is unchanged until reconciliation (#6) replaces it.
+            self.api_client.get_transactions_by_date(
+                from_date=from_date, to_date=to_date, account_ids=list(sure_account_ids)
             )
 
             created = duplicates = rejected = 0
@@ -85,8 +79,8 @@ class OFXProcessor:
                 bank_name = mapping.bank_name
 
                 transaction = Transaction.from_ofx_data(
-                    sure_account_id=mapping.sure_account_id,
-                    data=data)
+                    sure_account_id=mapping.sure_account_id, data=data
+                )
 
                 result = self.api_client.create_transaction(transaction=transaction)
                 if getattr(result, "is_duplicate", False):
@@ -96,7 +90,7 @@ class OFXProcessor:
                 else:
                     rejected += 1
                 create_transaction(mapping.id, transaction, result)
-                upsert_account_sync(mapping.id) 
+                upsert_account_sync(mapping.id)
 
             move(
                 file_path,
@@ -106,8 +100,8 @@ class OFXProcessor:
                     account_name,
                     file_name,
                     from_date,
-                    to_date
-                )
+                    to_date,
+                ),
             )
 
             # Counts only: no payees, amounts or account numbers.
@@ -124,13 +118,9 @@ class OFXProcessor:
             log(f"file.failed file={file_name} error={category}")
             log_sensitive(f"Error processing {file_name}: {type(e).__name__}: {e}")
             move(
-                file_path,
-                archive_file(
-                    FAILED_DIR,
-                    bank_name,
-                    account_name,
-                    file_name
-                )
+                file_path, archive_file(FAILED_DIR, bank_name, account_name, file_name)
             )
 
-            self.stats.on_failure(file_name, category, os.path.join(DATA_PATH, "stats.json"))
+            self.stats.on_failure(
+                file_name, category, os.path.join(DATA_PATH, "stats.json")
+            )
