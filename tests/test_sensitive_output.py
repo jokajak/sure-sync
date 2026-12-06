@@ -36,7 +36,9 @@ from core.models.stats import (
     sanitize_stored_file_label,
 )
 
-# Re-export the worker/dashboard harness fixture from the regression suite.
+# Re-export the worker/dashboard harness fixtures from the regression suite
+# (``ingest`` depends on ``ingest_setup``).
+ingest_setup = regressions.ingest_setup
 ingest = regressions.ingest
 
 PAYEE = "Example Cafe Unique Payee"
