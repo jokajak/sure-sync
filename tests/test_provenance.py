@@ -6,6 +6,7 @@ Synthetic data only. Service tests run on SQLite and, when
 
 import os
 import uuid
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -23,6 +24,7 @@ import core.db
 from core import db
 from core.models.account import Account
 from core.models.provenance import DeliveryErrorCode, DeliveryState, ImportOutcome
+from core.services import local_reconciliation as local
 from core.services import provenance as prov
 from core.services.reconciliation import (
     Decision,
@@ -1109,3 +1111,161 @@ def test_no_filenames_or_paths_are_stored(engine, tmp_path):
             plan,
             source_metadata={"r1": {"fitid_status": "made-up"}},
         )
+
+
+def local_evidence(account_id, digest=SHA_A, *, complete=True):
+    return local.ImportEvidence(
+        account_id=account_id,
+        file_sha256=digest,
+        source_format="csv",
+        profile_name="bank-x",
+        profile_version=1,
+        currency="USD",
+        coverage_start=date(2024, 1, 1),
+        coverage_end=date(2024, 1, 31),
+        coverage_complete=complete,
+    )
+
+
+def test_shared_local_reconciliation_preserves_occurrences_and_replays(engine):
+    account_id = make_account(engine)
+    fingerprint = fp(account_id, 5, "-3", "parking")
+    evidence = local_evidence(account_id)
+    counts = []
+    for digest, size in ((SHA_A, 2), (SHA_B, 2), ("c" * 64, 3)):
+        rows = [obs(str(i), fingerprint) for i in range(size)]
+        submitted = replace(evidence, file_sha256=digest)
+        result = local.reconcile_local_import(engine, submitted, rows)
+        assert result.outcome == ImportOutcome.SUCCEEDED
+        assert not result.replayed
+        assert result.unconfirmed_canonical_ids == ()
+        counts.append(len(result.created_canonical_ids))
+        assert len({row.canonical_id for row in result.rows}) == size
+
+        replay = local.reconcile_local_import(engine, submitted, rows)
+        assert replay.import_id == result.import_id
+        assert replay.replayed
+        assert replay.rows == result.rows
+        assert replay.created_canonical_ids == ()
+        assert replay.unconfirmed_canonical_ids is None
+    assert counts == [2, 0, 1]
+    assert table_count(engine, "canonical_transaction") == 3
+    assert table_count(engine, "statement_import") == 3
+    assert table_count(engine, "import_observation") == 7
+    assert table_count(engine, "delivery") == 0
+
+
+def test_shared_local_reconciliation_surfaces_reviews_and_unconfirmed(engine):
+    account_id = make_account(engine)
+    evidence = local_evidence(account_id)
+    old = [obs("a", fp(account_id, 5, "-3", "parking"))]
+    first = local.reconcile_local_import(engine, evidence, old)
+    (canonical_id,) = first.created_canonical_ids
+
+    result = local.reconcile_local_import(
+        engine, replace(evidence, file_sha256=SHA_B), []
+    )
+    assert result.unconfirmed_canonical_ids == (canonical_id,)
+
+    incomplete = replace(evidence, file_sha256="c" * 64, coverage_complete=False)
+    review = local.reconcile_local_import(engine, incomplete, old)
+    (row,) = review.rows
+    assert review.outcome == ImportOutcome.PARTIAL
+    assert review.created_canonical_ids == ()
+    assert row.outcome == Outcome.REVIEW
+    assert row.reason == Reason.UNCERTAIN_COVERAGE
+    assert row.canonical_id is None
+    assert row.candidate_ids == (canonical_id,)
+    assert local.reconcile_local_import(engine, incomplete, old).rows == review.rows
+    assert table_count(engine, "canonical_transaction") == 1
+    assert table_count(engine, "delivery") == 0
+
+
+def test_shared_local_reconciliation_rejects_replay_with_changed_inputs(engine):
+    account_id = make_account(engine)
+    other_account = make_account(engine, "other")
+    evidence = local_evidence(account_id)
+    rows = [obs("a", fp(account_id, 5, "-3", "parking"))]
+    first = local.reconcile_local_import(engine, evidence, rows)
+    with pytest.raises(prov.OutOfScopeError):
+        local.reconcile_local_import(
+            engine, replace(evidence, account_id=other_account), rows
+        )
+    with pytest.raises(prov.ImportConflictError):
+        local.reconcile_local_import(engine, replace(evidence, profile_version=2), rows)
+    with pytest.raises(prov.ImportConflictError):
+        local.reconcile_local_import(
+            engine, evidence, [obs("a", fp(account_id, 5, "-4", "parking"))]
+        )
+    equivalent = [obs("a", fp(account_id, 5, "-3.00", "parking"))]
+    replay = local.reconcile_local_import(engine, evidence, equivalent)
+    assert replay.rows == first.rows
+    assert table_count(engine, "statement_import") == 1
+    assert table_count(engine, "canonical_transaction") == 1
+
+
+def test_shared_local_reconciliation_cannot_adopt_new_evidence(engine, monkeypatch):
+    account_id = make_account(engine)
+    evidence = local_evidence(account_id)
+    rows = [obs("a", fp(account_id, 5, "-3", "parking"))]
+    inputs_original = prov.planning_inputs
+
+    def inputs_after_refresh(engine, import_id):
+        record(
+            engine,
+            account_id,
+            source_format="csv",
+            currency="USD",
+            profile_name="bank-x",
+            profile_version=2,
+        )
+        return inputs_original(engine, import_id)
+
+    monkeypatch.setattr(prov, "planning_inputs", inputs_after_refresh)
+    with pytest.raises(prov.StalePlanError):
+        local.reconcile_local_import(engine, evidence, rows)
+    assert table_count(engine, "canonical_transaction") == 0
+    assert table_count(engine, "import_observation") == 0
+    assert table_count(engine, "statement_import") == 1
+
+
+def test_shared_local_reconciliation_requires_currency_for_complete_coverage(engine):
+    account_id = make_account(engine)
+    evidence = replace(local_evidence(account_id), currency=None)
+    rows = [obs("a", fp(account_id, 5, "-3", "parking"))]
+    with pytest.raises(prov.ProvenanceError, match="requires a statement currency"):
+        local.reconcile_local_import(engine, evidence, rows)
+    assert table_count(engine, "statement_import") == 0
+
+
+def test_shared_local_reconciliation_cannot_commit_against_stale_history(
+    engine, monkeypatch
+):
+    account_id = make_account(engine)
+    evidence = local_evidence(account_id)
+    rows = [obs("a", fp(account_id, 5, "-3", "parking"))]
+    original = local.plan_reconciliation
+
+    def plan_then_competitor(observations, history, coverage):
+        stale_plan = original(observations, history, coverage)
+        import_and_apply(engine, account_id, SHA_B, rows, **JANUARY)
+        return stale_plan
+
+    monkeypatch.setattr(local, "plan_reconciliation", plan_then_competitor)
+    with pytest.raises(prov.StalePlanError):
+        local.reconcile_local_import(engine, evidence, rows)
+    assert table_count(engine, "canonical_transaction") == 1
+    assert table_count(engine, "import_observation") == 1
+    statement, _ = record(
+        engine,
+        account_id,
+        source_format="csv",
+        currency="USD",
+        profile_name="bank-x",
+        profile_version=1,
+        coverage_start=evidence.coverage_start,
+        coverage_end=evidence.coverage_end,
+        coverage_complete=True,
+    )
+    assert statement.outcome == ImportOutcome.PENDING
+    assert prov.observations_for_import(engine, statement.id) == []
