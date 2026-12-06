@@ -140,12 +140,33 @@ def record(engine, account_id, sha=SHA_A, **kwargs):
     return prov.record_import(engine, account_id=account_id, file_sha256=sha, **kwargs)
 
 
+def apply(engine, import_id, rows, plan, **kwargs):
+    """Apply with the current generation and history (plan made just now)."""
+    inputs = prov.planning_inputs(engine, import_id)
+    return prov.apply_plan(
+        engine,
+        import_id,
+        rows,
+        plan,
+        evidence_generation=inputs.evidence_generation,
+        history_count=inputs.history_count,
+        **kwargs,
+    )
+
+
 def import_and_apply(engine, account_id, sha, rows, **kwargs):
     imported, _ = record(engine, account_id, sha, **kwargs)
-    history = prov.canonical_history(engine, account_id)
-    coverage = prov.import_coverage(imported)
-    plan = plan_reconciliation(rows, history, [coverage] if coverage else [])
-    return prov.apply_plan(engine, imported.id, rows, plan), plan
+    inputs = prov.planning_inputs(engine, imported.id)
+    plan = plan_reconciliation(rows, inputs.history, inputs.coverage)
+    result = prov.apply_plan(
+        engine,
+        imported.id,
+        rows,
+        plan,
+        evidence_generation=inputs.evidence_generation,
+        history_count=inputs.history_count,
+    )
+    return result, plan
 
 
 def table_count(engine, table):
@@ -279,7 +300,7 @@ def test_completed_import_returns_existing_and_refuses_other_metadata(engine):
         record(engine, account_id, profile_name="other")
     # Re-applying a completed import is refused; nothing is duplicated.
     with pytest.raises(prov.ProvenanceError):
-        prov.apply_plan(
+        apply(
             engine,
             again.id,
             rows,
@@ -417,13 +438,13 @@ def test_apply_plan_is_atomic(engine, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(prov.uuid, "uuid4", crash)
         with pytest.raises(RuntimeError):
-            prov.apply_plan(engine, imported.id, rows, plan)
+            apply(engine, imported.id, rows, plan)
 
     assert prov.get_import(engine, imported.id).outcome == ImportOutcome.PENDING
     assert table_count(engine, "import_observation") == 0
     assert table_count(engine, "canonical_transaction") == 0
     # Recoverable: the same import applies cleanly afterwards.
-    assert len(prov.apply_plan(engine, imported.id, rows, plan).created) == 2
+    assert len(apply(engine, imported.id, rows, plan).created) == 2
 
 
 def test_apply_plan_validates_plan_and_scope(engine):
@@ -450,15 +471,199 @@ def test_apply_plan_validates_plan_and_scope(engine):
     ]
     for plan in bad_plans:
         with pytest.raises(prov.ProvenanceError):
-            prov.apply_plan(engine, imported.id, rows, plan)
+            apply(engine, imported.id, rows, plan)
 
     wrong_account = [obs("a", fp(other_id, 2, "-1", "other"))]
     with pytest.raises(prov.ProvenanceError):
-        prov.apply_plan(
+        apply(
             engine, imported.id, wrong_account, plan_reconciliation(wrong_account, ())
         )
     assert prov.get_import(engine, imported.id).outcome == ImportOutcome.PENDING
     assert table_count(engine, "import_observation") == 1
+
+
+# ------------------------------------------------------------- stale plans
+
+JANUARY = {
+    "currency": "USD",
+    "coverage_start": date(2024, 1, 1),
+    "coverage_end": date(2024, 1, 31),
+}
+
+
+def snapshot(engine):
+    tables = ("statement_import", "import_observation", "canonical_transaction")
+    with engine.connect() as connection:
+        return {
+            table: connection.execute(text(f"SELECT * FROM {table}")).all()
+            for table in tables
+        }
+
+
+def test_stale_plan_after_coverage_revoked_changes_nothing(engine):
+    account_id = make_account(engine)
+    row = obs("r1", fp(account_id, 5, "-3", "parking"))
+    first, _ = import_and_apply(
+        engine, account_id, SHA_A, [row], coverage_complete=True, **JANUARY
+    )
+    (canonical_id,) = first.created
+
+    imported, created = record(
+        engine, account_id, SHA_B, coverage_complete=True, **JANUARY
+    )
+    assert created and imported.evidence_generation == 1
+    inputs = prov.planning_inputs(engine, imported.id)
+    stale = plan_reconciliation([row], inputs.history, inputs.coverage)
+    assert stale.decisions[0].outcome == Outcome.MATCH
+
+    # Same metadata again: no new evidence, so the generation is unchanged.
+    again, _ = record(engine, account_id, SHA_B, coverage_complete=True, **JANUARY)
+    assert again.evidence_generation == 1
+    # Coverage revoked for the same bytes and account: same import, new evidence.
+    revoked, created = record(engine, account_id, SHA_B, **JANUARY)
+    assert not created
+    assert revoked.id == imported.id
+    assert revoked.evidence_generation == 2
+    assert not revoked.coverage_complete
+
+    before = snapshot(engine)
+    with pytest.raises(prov.StalePlanError):
+        prov.apply_plan(
+            engine,
+            imported.id,
+            [row],
+            stale,
+            evidence_generation=inputs.evidence_generation,
+            history_count=inputs.history_count,
+        )
+    assert snapshot(engine) == before
+    assert prov.get_import(engine, imported.id).outcome == ImportOutcome.PENDING
+
+    fresh_inputs = prov.planning_inputs(engine, imported.id)
+    assert fresh_inputs.evidence_generation == 2
+    assert fresh_inputs.coverage == ()
+    fresh = plan_reconciliation([row], fresh_inputs.history, fresh_inputs.coverage)
+    assert [(d.outcome, d.reason) for d in fresh.decisions] == [
+        (Outcome.REVIEW, Reason.UNCERTAIN_COVERAGE)
+    ]
+    result = prov.apply_plan(
+        engine,
+        imported.id,
+        [row],
+        fresh,
+        evidence_generation=fresh_inputs.evidence_generation,
+        history_count=fresh_inputs.history_count,
+    )
+    assert result.outcome == ImportOutcome.PARTIAL
+    (stored,) = prov.observations_for_import(engine, imported.id)
+    assert stored.outcome == "review"
+    assert stored.canonical_id is None
+    assert stored.candidate_ids == [canonical_id]
+
+
+def test_stale_plan_after_history_changes_nothing(engine):
+    account_id = make_account(engine)
+    rows = [obs("r1", fp(account_id, 5, "-3", "parking"))]
+    first, _ = record(engine, account_id, SHA_A)
+    second, _ = record(engine, account_id, SHA_B)
+    first_inputs = prov.planning_inputs(engine, first.id)
+    second_inputs = prov.planning_inputs(engine, second.id)
+    stale = plan_reconciliation(rows, second_inputs.history, second_inputs.coverage)
+    assert stale.decisions[0].outcome == Outcome.NEW
+
+    # Another import of the same account is applied in between.
+    prov.apply_plan(
+        engine,
+        first.id,
+        rows,
+        plan_reconciliation(rows, first_inputs.history),
+        evidence_generation=first_inputs.evidence_generation,
+        history_count=first_inputs.history_count,
+    )
+    before = snapshot(engine)
+    with pytest.raises(prov.StalePlanError):
+        prov.apply_plan(
+            engine,
+            second.id,
+            rows,
+            stale,
+            evidence_generation=second_inputs.evidence_generation,
+            history_count=second_inputs.history_count,
+        )
+    assert snapshot(engine) == before
+    assert table_count(engine, "canonical_transaction") == 1
+
+    fresh_inputs = prov.planning_inputs(engine, second.id)
+    fresh = plan_reconciliation(rows, fresh_inputs.history, fresh_inputs.coverage)
+    assert fresh.decisions[0].outcome == Outcome.REVIEW
+    result = prov.apply_plan(
+        engine,
+        second.id,
+        rows,
+        fresh,
+        evidence_generation=fresh_inputs.evidence_generation,
+        history_count=fresh_inputs.history_count,
+    )
+    assert result.created == ()
+    assert table_count(engine, "canonical_transaction") == 1
+
+
+# ------------------------------------------------------------- scope checks
+
+
+def _assert_out_of_scope(engine, import_id, rows, plan):
+    before = snapshot(engine)
+    with pytest.raises(prov.OutOfScopeError):
+        apply(engine, import_id, rows, plan)
+    assert snapshot(engine) == before
+    assert prov.get_import(engine, import_id).outcome == ImportOutcome.PENDING
+
+
+def test_review_candidate_of_another_account_is_rejected(engine):
+    account_id = make_account(engine, "1")
+    other_id = make_account(engine, "2")
+    other, _ = import_and_apply(
+        engine, other_id, SHA_A, [obs("o", fp(other_id, 2, "-1", "one"))]
+    )
+    rows = [obs("a", fp(account_id, 2, "-1", "one"))]
+    imported, _ = record(engine, account_id, SHA_A)
+    review = Plan((Decision("a", Outcome.REVIEW, Reason.NEAR_DATE, other.created),), ())
+    _assert_out_of_scope(engine, imported.id, rows, review)
+
+
+def test_candidates_in_another_currency_are_rejected(engine):
+    account_id = make_account(engine)
+    euro, _ = import_and_apply(
+        engine,
+        account_id,
+        SHA_A,
+        [obs("e", fp(account_id, 2, "-1", "one", currency="EUR"), "FIT-E")],
+        currency="EUR",
+    )
+    (euro_id,) = euro.created
+    rows = [obs("a", fp(account_id, 2, "-1", "one"), "FIT-E")]
+    imported, _ = record(engine, account_id, SHA_B, currency="USD")
+
+    match = Plan((Decision("a", Outcome.MATCH, Reason.STABLE_REF, (euro_id,)),), ())
+    _assert_out_of_scope(engine, imported.id, rows, match)
+    review = Plan(
+        (Decision("a", Outcome.REVIEW, Reason.CONFLICTING_REF, (euro_id,)),), ()
+    )
+    _assert_out_of_scope(engine, imported.id, rows, review)
+    # An observation in another currency than the statement's is refused too.
+    euro_rows = [obs("a", fp(account_id, 2, "-1", "one", currency="EUR"))]
+    _assert_out_of_scope(
+        engine, imported.id, euro_rows, plan_reconciliation(euro_rows, ())
+    )
+
+    # The planner keys stable refs by account only, so planning_inputs scopes
+    # history to the statement's currency: the EUR canonical is not a
+    # candidate and the USD row is new.
+    inputs = prov.planning_inputs(engine, imported.id)
+    assert inputs.history == ()
+    plan = plan_reconciliation(rows, inputs.history, inputs.coverage)
+    assert plan.decisions[0].outcome == Outcome.NEW
+    assert apply(engine, imported.id, rows, plan).outcome == ImportOutcome.SUCCEEDED
 
 
 # -------------------------------------------------------------- uniqueness
@@ -484,7 +689,7 @@ def test_one_observation_per_canonical_per_import(engine):
     )
     imported, _ = record(engine, account_id, SHA_B)
     with pytest.raises(prov.ProvenanceError):
-        prov.apply_plan(engine, imported.id, rows, double_link)
+        apply(engine, imported.id, rows, double_link)
     assert prov.get_import(engine, imported.id).outcome == ImportOutcome.PENDING
     assert table_count(engine, "import_observation") == 1
 
@@ -662,7 +867,7 @@ def test_no_filenames_or_paths_are_stored(engine, tmp_path):
     rows = [obs("r1", fp(account_id, 2, "-1", "one"), "F1")]
     imported, _ = record(engine, account_id, sha)
     plan = plan_reconciliation(rows, ())
-    prov.apply_plan(
+    apply(
         engine,
         imported.id,
         rows,
@@ -707,7 +912,7 @@ def test_no_filenames_or_paths_are_stored(engine, tmp_path):
     assert sha in dump
 
     with pytest.raises(prov.ProvenanceError):
-        prov.apply_plan(
+        apply(
             engine,
             record(engine, account_id, SHA_B)[0].id,
             rows,

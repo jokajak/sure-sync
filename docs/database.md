@@ -134,7 +134,7 @@ code that reads or writes them is `core/services/provenance.py`.
 
 | Table | One row per | Key columns |
 | --- | --- | --- |
-| `statement_import` | statement for one mapped account from one file | `account_id` (FK `account`), `file_sha256`, `source_format`, `profile_name`/`profile_version`, `currency`, `coverage_start`/`coverage_end`/`coverage_complete`, `outcome`, `error_code`, `attempt_count` |
+| `statement_import` | statement for one mapped account from one file | `account_id` (FK `account`), `file_sha256`, `source_format`, `profile_name`/`profile_version`, `currency`, `coverage_start`/`coverage_end`/`coverage_complete`, `outcome`, `error_code`, `attempt_count`, `evidence_generation` |
 | `import_observation` | statement row in an import | `import_id`, `row_index`, `row_key`, `posted_on`, `amount` (exact text), `currency`, `description_key`, `stable_ref`, `source_metadata`, `outcome`, `reason`, `canonical_id`, `candidate_ids` |
 | `canonical_transaction` | real transaction | `canonical_id` (uuid4 text, primary key), `account_id`, the fingerprint fields, `stable_ref`, `first_import_id` |
 | `delivery` | canonical transaction sent (or being sent) to Sure | `canonical_id`, `sure_account_id`, `state`, `external_id` (= `canonical_id`), `remote_id`, `attempts`, `last_error_code` |
@@ -156,7 +156,29 @@ bytes and account (`created=False`) and increments `attempt_count`; it never
 adds a second row. A `succeeded`/`partial` import is otherwise left
 unchanged, and different metadata for it raises `ImportConflictError`. A
 `pending` or `failed` import holds no observations, so its metadata is
-refreshed and a failed one returns to `pending`.
+refreshed and a failed one returns to `pending`. If that changes any planning
+evidence (source format, profile, currency or coverage), `evidence_generation`
+is incremented.
+
+**Stale plans.** A plan is valid only for the inputs it was computed from.
+Read them with `planning_inputs(engine, import_id)` (coverage, canonical
+history, `evidence_generation`, `history_count`) and pass the generation and
+count back to `apply_plan`. In the same transaction that writes, and before
+any write, `apply_plan`:
+
+- locks the account row (PostgreSQL; SQLite already has a single writer), so
+  applies for one account are serialized;
+- claims the import with a compare-and-set on
+  `(id, outcome = pending, evidence_generation)`;
+- recounts the account's canonicals (in the import's currency, when it
+  declares one) and compares the count with `history_count`. Canonicals are
+  never updated or deleted, so the count identifies the history exactly;
+  linking a MATCH adds no canonical and does not change planner input.
+
+A mismatch raises `StalePlanError` and changes nothing; read the inputs
+again, plan again and apply the new plan. Example: a plan made under complete
+coverage gives MATCH; the same bytes are re-recorded with coverage revoked;
+the old plan is refused, and a new plan gives REVIEW.
 
 **Import outcome.**
 
@@ -169,9 +191,14 @@ failed  --record_import--> pending  (same bytes, retried)
 
 `apply_plan` stores every observation and the #40 `Decision` (outcome and
 reason) in one transaction: NEW rows get a new canonical, MATCH rows are
-linked to an existing canonical of the same account, REVIEW rows stay
-unlinked and keep their candidate IDs. On any error nothing is written and the
-import stays `pending`. The database allows at most one observation per
+linked to an existing canonical, REVIEW rows stay unlinked and keep their
+candidate IDs. Before writing, every MATCH target and every REVIEW candidate
+must exist, belong to the import's account and have the row's currency, and
+every row's currency must equal the import's currency when it declares one;
+otherwise `OutOfScopeError` is raised. The planner keys stable references by
+account only, so `planning_inputs` limits history to the import's currency
+when it declares one (#36: compare references only within one account and
+currency). On any error nothing is written and the import stays `pending`. The database allows at most one observation per
 canonical transaction per import (`UNIQUE (import_id, canonical_id)`; rows in
 review hold NULL, which never conflicts), and a review row can never hold a
 link.
@@ -206,7 +233,7 @@ lookup, never by posting again blindly.
 
 **Not yet wired.** The worker, dashboard and CLI do not use these tables, and
 live ingestion is unchanged. Still to come: worker integration (record
-imports, plan with `canonical_history`, `apply_plan`), #7 delivery through
+imports, plan from `planning_inputs`, `apply_plan`), #7 delivery through
 Sure's `external_id`, a bootstrap pass for transactions that earlier releases
 already sent to Sure without an `external_id`, and review resolution for
 `partial` imports. Downgrading to `0002` drops the four tables and the

@@ -108,6 +108,9 @@ class StatementImport(SQLModel, table=True):
             name="ck_statement_import_coverage_order",
         ),
         CheckConstraint("attempt_count >= 1", name="ck_statement_import_attempts"),
+        CheckConstraint(
+            "evidence_generation >= 1", name="ck_statement_import_evidence_generation"
+        ),
     )
 
     id: int | None = Field(default=None, primary_key=True)
@@ -125,6 +128,11 @@ class StatementImport(SQLModel, table=True):
     )
     error_code: str | None = Field(default=None, sa_type=String(32))
     attempt_count: int = Field(default=1, nullable=False)
+    # Bumped whenever planning evidence (format, profile, currency, coverage)
+    # of a pending/failed import changes; a plan is bound to the value it read.
+    evidence_generation: int = Field(
+        default=1, nullable=False, sa_column_kwargs={"server_default": "1"}
+    )
     created_at: datetime = _naive_utc_column()
     updated_at: datetime = _naive_utc_column()
     completed_at: datetime | None = _naive_utc_column(nullable=True)

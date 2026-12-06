@@ -16,6 +16,26 @@ and mismatched metadata for it raises ``ImportConflictError``. A ``pending``
 or ``failed`` import holds no observations (``apply_plan`` is atomic), so
 its metadata is refreshed and a failed one is reopened as ``pending``.
 
+Stale plans
+-----------
+A plan is only valid for the evidence it was computed from. Two inputs can
+change between planning and applying, and ``apply_plan`` re-checks both in
+the same transaction that writes, before any write:
+
+* the import's planning evidence (format, profile, currency, coverage):
+  ``record_import`` bumps ``evidence_generation`` whenever it changes them,
+  and ``apply_plan`` claims the import with a compare-and-set on
+  ``(id, outcome='pending', evidence_generation)``;
+* the account's canonical history (in the import's currency, when it
+  declares one): canonicals are never deleted or updated, so the number of
+  canonicals in that scope identifies the history exactly. ``apply_plan`` locks the account row (serializing applies for one
+  account) and compares that count with ``history_count``, the length of the
+  ``canonical_history`` the plan used. Linking a MATCH adds no canonical and
+  does not change planner input.
+
+Either mismatch raises ``StalePlanError`` and nothing is written; read the
+inputs again (``planning_inputs``), plan again and apply the new plan.
+
 Delivery state machine
 ----------------------
 ::
@@ -45,12 +65,13 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from sqlalchemy import update
+from sqlalchemy import func, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from core.helpers.clock import utc_now
+from core.models.account import Account
 from core.models.provenance import (
     CanonicalTransaction,
     Delivery,
@@ -97,6 +118,31 @@ class ProvenanceError(ValueError):
 
 class ImportConflictError(ProvenanceError):
     """The same bytes were already imported for the account differently."""
+
+
+class StalePlanError(ProvenanceError):
+    """The plan was made from evidence or history that has since changed."""
+
+
+class OutOfScopeError(ProvenanceError):
+    """A decision names a canonical outside the import's account or currency."""
+
+
+@dataclass(frozen=True, slots=True)
+class PlanningInputs:
+    """Everything the planner needs for one import, read in one statement each.
+
+    Pass ``evidence_generation`` and ``history_count`` back to ``apply_plan``.
+    """
+
+    import_id: int
+    evidence_generation: int
+    coverage: tuple[CompleteCoverage, ...]
+    history: tuple[Canonical, ...]
+
+    @property
+    def history_count(self) -> int:
+        return len(self.history)
 
 
 class IllegalDeliveryTransition(ProvenanceError):
@@ -234,6 +280,9 @@ def record_import(
                                 "account with different metadata"
                             )
                     else:
+                        if any(getattr(existing, k) != v for k, v in fields.items()):
+                            # Any plan made from the old evidence is now stale.
+                            existing.evidence_generation += 1
                         for key, value in fields.items():
                             setattr(existing, key, value)
                         existing.outcome = ImportOutcome.PENDING.value
@@ -319,11 +368,62 @@ def _check_fingerprint(fingerprint: Fingerprint, record: StatementImport) -> Non
     if not _CURRENCY_RE.fullmatch(fingerprint.currency or ""):
         raise ProvenanceError("observation currency must be a three-letter code")
     if record.currency is not None and fingerprint.currency != record.currency:
-        raise ProvenanceError("observation currency differs from the statement")
+        raise OutOfScopeError("observation currency differs from the statement")
     if type(fingerprint.posted_on) is not date:
         raise ProvenanceError("observation posted_on must be a date")
     if not isinstance(fingerprint.description_key, str):
         raise ProvenanceError("observation description_key must be text")
+
+
+def planning_inputs(engine: Engine, import_id: int) -> PlanningInputs:
+    """Read the coverage, history and generation a plan for an import needs."""
+    record = get_import(engine, import_id)
+    if record is None:
+        raise ProvenanceError("unknown import")
+    coverage = import_coverage(record)
+    return PlanningInputs(
+        import_id=record.id,
+        evidence_generation=record.evidence_generation,
+        coverage=(coverage,) if coverage else (),
+        history=canonical_history(engine, record.account_id, record.currency),
+    )
+
+
+def _check_scope(session, record, observations, decisions) -> None:
+    """Every MATCH target and REVIEW candidate must be in the row's scope.
+
+    Scope is the import's account and the row's currency (which equals the
+    import's currency whenever the import declares one).
+    """
+    wanted = {
+        canonical_id
+        for decision in decisions
+        if Outcome(decision.outcome) != Outcome.NEW
+        for canonical_id in decision.canonical_ids
+    }
+    if not wanted:
+        return
+    found = {
+        canonical_id: (account_id, currency)
+        for canonical_id, account_id, currency in session.exec(
+            select(
+                CanonicalTransaction.canonical_id,
+                CanonicalTransaction.account_id,
+                CanonicalTransaction.currency,
+            ).where(CanonicalTransaction.canonical_id.in_(wanted))
+        ).all()
+    }
+    for row, decision in zip(observations, decisions, strict=True):
+        for canonical_id in decision.canonical_ids:
+            scope = found.get(canonical_id)
+            if scope is None:
+                raise OutOfScopeError("a decision names an unknown canonical")
+            if scope[0] != record.account_id:
+                raise OutOfScopeError("a decision names a canonical of another account")
+            if scope[1] != row.fingerprint.currency:
+                raise OutOfScopeError(
+                    "a decision names a canonical in another currency"
+                )
 
 
 def apply_plan(
@@ -332,15 +432,22 @@ def apply_plan(
     observations: Sequence[Observation],
     plan: Plan,
     *,
+    evidence_generation: int,
+    history_count: int,
     source_metadata: Mapping[str, Mapping] | None = None,
 ) -> ApplyResult:
     """Store a pending import's observations and decisions in one transaction.
 
     NEW rows get a fresh canonical UUID, MATCH rows are linked to their
-    existing canonical (which must belong to the import's account), REVIEW
-    rows are stored unlinked with their reason and candidate IDs. The import
-    becomes ``succeeded``, or ``partial`` when any row is in review. Any error
-    rolls everything back and leaves the import ``pending``.
+    existing canonical, REVIEW rows are stored unlinked with their reason and
+    candidate IDs. Every MATCH target and REVIEW candidate must exist and
+    belong to the import's account and the row's currency. The import becomes
+    ``succeeded``, or ``partial`` when any row is in review.
+
+    ``evidence_generation`` and ``history_count`` describe the inputs the plan
+    was computed from (see ``planning_inputs``); if either no longer matches,
+    ``StalePlanError`` is raised. Any error rolls everything back and leaves
+    the import ``pending`` and unchanged.
 
     ``source_metadata`` maps row IDs to extra fields; only
     ``SAFE_METADATA_KEYS`` are kept.
@@ -353,6 +460,9 @@ def apply_plan(
         raise ProvenanceError("plan decisions must match observations in order")
     if len({o.row_id for o in observations}) != len(observations):
         raise ProvenanceError("observation row IDs must be unique")
+    for value in (evidence_generation, history_count):
+        if type(value) is not int:
+            raise ProvenanceError("plan generation values must be integers")
     for decision in decisions:
         outcome = Outcome(decision.outcome)
         Reason(decision.reason)
@@ -371,38 +481,50 @@ def apply_plan(
         try:
             with session.begin():
                 now = utc_now()
-                # Compare-and-set first: it also takes the write lock, so two
-                # workers cannot apply the same import concurrently.
+                current = session.get(StatementImport, import_id)
+                if current is None:
+                    raise ProvenanceError("unknown import")
+                # Serialize applies for one account (PostgreSQL row lock;
+                # SQLite already allows one writer), so the history count
+                # below cannot change before this transaction commits.
+                session.exec(
+                    select(Account.id)
+                    .where(Account.id == current.account_id)
+                    .with_for_update()
+                ).first()
+                # Compare-and-set on the evidence the plan was made from.
                 claimed = session.exec(
                     update(StatementImport)
                     .where(StatementImport.id == import_id)
                     .where(StatementImport.outcome == ImportOutcome.PENDING.value)
+                    .where(StatementImport.evidence_generation == evidence_generation)
                     .values(outcome=final.value, updated_at=now, completed_at=now)
+                    .execution_options(synchronize_session=False)
                 )
                 if claimed.rowcount != 1:
+                    session.expire_all()
+                    latest = session.get(StatementImport, import_id)
+                    if latest.outcome == ImportOutcome.PENDING.value:
+                        raise StalePlanError(
+                            "the import's evidence changed after planning"
+                        )
                     raise ProvenanceError("only a pending import can be applied")
+                session.expire_all()
                 record = session.get(StatementImport, import_id)
+                history_now = session.exec(
+                    _history_scope(
+                        select(func.count()).select_from(CanonicalTransaction),
+                        record.account_id,
+                        record.currency,
+                    )
+                ).one()
+                if history_now != history_count:
+                    raise StalePlanError(
+                        "the account's canonical history changed after planning"
+                    )
                 for row in observations:
                     _check_fingerprint(row.fingerprint, record)
-
-                matched = {
-                    d.canonical_ids[0]
-                    for d in decisions
-                    if Outcome(d.outcome) == Outcome.MATCH
-                }
-                if matched:
-                    found = set(
-                        session.exec(
-                            select(CanonicalTransaction.canonical_id)
-                            .where(CanonicalTransaction.canonical_id.in_(matched))
-                            .where(CanonicalTransaction.account_id == record.account_id)
-                        ).all()
-                    )
-                    if found != matched:
-                        raise ProvenanceError(
-                            "a MATCH decision names an unknown canonical "
-                            "for this account"
-                        )
+                _check_scope(session, record, observations, decisions)
 
                 links: dict[str, str] = {}
                 created: list[str] = []
@@ -482,14 +604,26 @@ def observations_for_import(engine: Engine, import_id: int) -> list[ImportObserv
         )
 
 
-def canonical_history(engine: Engine, account_id: int) -> tuple[Canonical, ...]:
-    """All canonical transactions of a local account, as planner history."""
+def _history_scope(statement, account_id: int, currency: str | None):
+    statement = statement.where(CanonicalTransaction.account_id == account_id)
+    if currency is not None:
+        statement = statement.where(CanonicalTransaction.currency == currency)
+    return statement
+
+
+def canonical_history(
+    engine: Engine, account_id: int, currency: str | None = None
+) -> tuple[Canonical, ...]:
+    """Canonical transactions of a local account, as planner history.
+
+    With ``currency``, only that currency: stable references may only be
+    compared within one account and currency (#36), and the planner keys
+    them by account alone.
+    """
     key = account_key(account_id)
     with _session(engine) as session:
         rows = session.exec(
-            select(CanonicalTransaction)
-            .where(CanonicalTransaction.account_id == account_id)
-            .order_by(
+            _history_scope(select(CanonicalTransaction), account_id, currency).order_by(
                 CanonicalTransaction.created_at, CanonicalTransaction.canonical_id
             )
         ).all()

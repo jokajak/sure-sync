@@ -55,6 +55,9 @@ def upgrade() -> None:
         sa.Column("outcome", sa.String(16), nullable=False),
         sa.Column("error_code", sa.String(32)),
         sa.Column("attempt_count", sa.Integer, nullable=False),
+        sa.Column(
+            "evidence_generation", sa.Integer, nullable=False, server_default="1"
+        ),
         _timestamp("created_at"),
         _timestamp("updated_at"),
         _timestamp("completed_at", nullable=True),
@@ -78,6 +81,10 @@ def upgrade() -> None:
             name="ck_statement_import_coverage_order",
         ),
         sa.CheckConstraint("attempt_count >= 1", name="ck_statement_import_attempts"),
+        sa.CheckConstraint(
+            "evidence_generation >= 1",
+            name="ck_statement_import_evidence_generation",
+        ),
     )
 
     op.create_table(
