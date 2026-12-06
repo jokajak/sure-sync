@@ -331,10 +331,10 @@ def test_exists_handles_missing_currency():
 # --------------------------------------------------------------- database
 
 
-def test_db_round_trip_is_exact(monkeypatch):
+def test_db_round_trip_is_exact(monkeypatch, tmp_path):
     from datetime import datetime, timezone
 
-    from core.db import engine
+    from sqlmodel import create_engine
     from core.models.transaction_db import Transaction as TransactionDb
     from core.services import transaction_service
 
@@ -345,6 +345,10 @@ def test_db_round_trip_is_exact(monkeypatch):
         kwargs.setdefault("created_at", datetime.now(timezone.utc))
         return TransactionDb(**kwargs)
 
+    # Use a private engine: core.db may already have been imported by another
+    # test module with a different DATA_PATH, so its engine can't be relied on.
+    engine = create_engine(f"sqlite:///{tmp_path / 'money.db'}")
+    monkeypatch.setattr(transaction_service, "engine", engine)
     monkeypatch.setattr(transaction_service, "TransactionDb", make_row)
     SQLModel.metadata.create_all(engine)
     amounts = [Decimal("5.10"), Decimal("0.0001"), Decimal("12345678901.2345"), Decimal("0")]

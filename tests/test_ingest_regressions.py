@@ -216,8 +216,10 @@ def test_worker_ingests_mapped_ofx_and_dashboard_can_read_it(ingest):
         )
         for tx in sure.delivered
     ] == [
-        (REMOTE_ACCOUNT, "2026-01-05", -12.34, "expense", "USD"),
-        (REMOTE_ACCOUNT, "2026-01-06", 25.67, "income", "USD"),
+        # #3: exact fixed-point strings; direction comes from TRNAMT's sign
+        # via `nature`, and Sure applies the sign itself.
+        (REMOTE_ACCOUNT, "2026-01-05", "12.34", "expense", "USD"),
+        (REMOTE_ACCOUNT, "2026-01-06", "25.67", "income", "USD"),
     ]
     rows = client.get("/api/transactions").json()
     assert len(rows) == 2
