@@ -103,6 +103,11 @@ Edit `.env` to set your Sure API credentials and folder paths. The main `.env` v
 
 - Start the service
 > Make sure the ~~Maybe~~ Sure is running before composing.
+> **Upgrading an existing Compose deployment?** Follow the
+> [SQLite upgrade preflight](docs/database.md#sqlite-compose-upgrade-preflight)
+> before recreating either container, so a database in an old container's
+> writable layer is not lost.
+
 ```bash
 docker compose up -d
 ```

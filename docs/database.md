@@ -24,6 +24,61 @@ lock and checks the revision. Supply the same configuration to all services.
 The state directory may still contain separate JSON dashboard statistics; this
 change does not move those statistics into PostgreSQL.
 
+## SQLite Compose upgrade preflight
+
+**Before running `docker compose up`, `down`, or replacing either existing
+container**, identify where each old service actually kept its database.
+Older Compose configurations could pass the host's `DATA_PATH` from `.env`
+into the container while still mounting that host directory at `/app/data`.
+If the old in-container path was somewhere else, its database may live in a
+container's writable layer. Recreating or removing that container can
+destroy that copy. An existing but empty database on the mount is not
+evidence that there was no prior database.
+
+1. Identify the old worker and dashboard containers (`docker compose ps -a`
+   or `docker ps -a`). For **each** existing container, inspect its effective
+   `DATA_PATH`, working directory and mounts; do not dump the whole environment:
+
+   ```sh
+   docker inspect --format '{{range .Config.Env}}{{if eq (index (split . "=") 0) "DATA_PATH"}}{{println .}}{{end}}{{end}}' CONTAINER
+   docker inspect --format '{{.Config.WorkingDir}}{{range .Mounts}}{{println}}{{.Source}} -> {{.Destination}}{{end}}' CONTAINER
+   ```
+
+   If `DATA_PATH` is absent, use `/app/data`. For relative paths, resolve
+   against that container's working directory (normally `/app`). Check
+   `sure-sync.db` at that resolved path and at the mounted `/app/data` in
+   both services. Identical container path strings do not imply the same
+   backing file. Note whether a location is a mount shared by both services
+   or belongs to a single container's writable layer.
+2. Stop **both** services without removing them. Keep the old containers
+   stopped and intact while making and checking backups. Use an unsynced,
+   access-restricted host backup directory outside the source checkout;
+   keep separate copies for each candidate path. For files in the container
+   layer, use `docker cp CONTAINER:/actual/path/sure-sync.db PRIVATE_BACKUP_DIR/`
+   and copy any adjacent `sure-sync.db-wal`, `sure-sync.db-shm` or
+   `sure-sync.db-journal` into the same candidate directory. For a mounted
+   location, copy from the corresponding host directory while the services
+   are stopped. Preserve the original source files and optional
+   `stats.json` separately; do not start the services just to inspect them.
+3. On each **copy**, use SQLite's backup command to make a standalone
+   database in a separate new file. Verify it with `PRAGMA integrity_check`
+   (expect `ok`) and compare expected mappings, sync history, and
+   transaction-log counts. Do not choose a copy by timestamp alone. If
+   worker/web used different writable-layer files, the mounted file is
+   empty, or multiple candidates hold differing data, keep every backup
+   and decide explicitly which is authoritative before proceeding.
+4. For Compose, the new default destination is `sure-sync.db` in the host
+   directory bound to `/app/data`. If the verified database is already
+   there, keep it in place. If that destination does not exist, place the
+   verified standalone backup there with the service's required ownership
+   and access restrictions. **Never overwrite a different existing database
+   or leave its sidecar files next to a replacement.** For conflicting copies,
+   reconcile on separate files or configure a different shared destination
+   explicitly. Restart/recreate services only when the selected file and
+   independently verified backup are in place.
+
+## Applying migrations
+
 Before upgrading an existing installation, stop both services and back up
 the database separately from any statement intake. For SQLite, back up the
 correct database with SQLite's backup command; for PostgreSQL, take a
