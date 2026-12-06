@@ -15,6 +15,18 @@ flow can decide disposition without losing the source evidence.
 - `bank_id`, `institution_org`, `institution_fid`, `intu_bid` and
   `account_id` preserve the supplied account identifiers. Missing identifiers
   stay absent; the parser does not choose an account mapping.
+- `account_evidence` is a private `SourceAccount` object for the shared account
+  resolver. It uses an unambiguous `BANKACCTFROM` or `CCACCTFROM` of the matching
+  statement kind. Bank evidence can include `ACCTTYPE`, `BRANCHID` and
+  `ACCTKEY`; card evidence can include `ACCTKEY`. Optional fields are not
+  inferred. Correctly scoped transfer-recipient fields in a transaction are
+  not source evidence; other off-aggregate identity fields remain ambiguous.
+  A unique FI in the sign-on response may supply `ORG` and `FID`;
+  neither legacy metadata nor `INTU.BID` is a fallback for the resolver.
+  `account_evidence_status` is `observed`, `missing` or `ambiguous`. Only
+  `observed` provides an object, which can still lack fields required by the
+  resolver. Do not fall back to legacy fields when evidence is missing or
+  ambiguous. The existing live worker routing behavior is unchanged.
 - `currency` is the statement currency in uppercase, or absent.
 - `statement_number` is the one-based position in the parser's statement
   list, and `row_number` is the one-based transaction position within that
@@ -51,3 +63,5 @@ The parser retains all rows for both repeated and conflicting references
 and does not automatically merge rows with either identical or different IDs.
 Reconciliation must handle matching, ambiguity, and identifier changes across
 files, and persistence must keep the original observations.
+
+Qualifier placement follows [OFX 2.2, sections 11.3.1 and 11.3.2](https://www.financialdataexchange.org/common/Uploaded%20files/OFX%20files/OFX%202.2.pdf).

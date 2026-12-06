@@ -3,12 +3,20 @@ from datetime import date, datetime
 
 from bs4 import Tag
 from ofxparse import OfxParser as LibraryOfxParser
+from parsers.ofx_account import AccountEvidenceStatus, statement_account_evidence
 
 # Do not infer a placeholder from ID length, punctuation, or repetition alone.
 FITID_PLACEHOLDERS = frozenset({"", "0", "none", "null", "n/a"})
 
 
 class OfxStatementReader(LibraryOfxParser):
+    @classmethod
+    def parseStmtrs(cls, stmtrs_list, accountType):  # ofxparse override
+        accounts = super().parseStmtrs(stmtrs_list, accountType)
+        for account, statement in zip(accounts, stmtrs_list, strict=True):
+            account.qualified_evidence = statement_account_evidence(statement)
+        return accounts
+
     @classmethod
     def parseTransaction(cls, element):  # ofxparse override
         # ofxparse 0.21 requires FITID to parse a bank/card row. Allow an
@@ -68,7 +76,12 @@ def source_metadata(account, transaction, statement_number, row_number, signon):
 
     # Source evidence can contain financial details. Never log it or pass
     # it to Sure; persistence requires a separately reviewed private schema.
+    account_status, account_evidence = getattr(
+        account, "qualified_evidence", (AccountEvidenceStatus.MISSING, None)
+    )
     return {
+        "account_evidence_status": account_status,
+        "account_evidence": account_evidence,
         "statement_number": statement_number,
         "row_number": row_number,
         "institution_org": getattr(institution, "organization", None) or None,
