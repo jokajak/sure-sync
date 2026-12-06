@@ -18,141 +18,6 @@ async function updateStats() {
     }
 }
 
-let lastFetchedDate = null;
-const seenTransactions = new Set();
-
-let total = 0;
-let success = 0;
-let failed = 0;
-let duplicate = 0;
-let activeUploadFilter = 'all';
-const uploadFilterLabels = {
-    all: 'All uploads',
-    success: 'Successful uploads',
-    failed: 'Failed uploads',
-    duplicate: 'Duplicate uploads'
-};
-
-function applyUploadFilter() {
-    const rows = document.querySelectorAll('#uploads-tbody tr[data-status]');
-
-    rows.forEach(row => {
-        row.hidden = activeUploadFilter !== 'all' && row.dataset.status !== activeUploadFilter;
-    });
-
-    const visibleRows = [...rows].some(row => !row.hidden);
-    const emptyRow = document.getElementById('uploads-empty');
-    const emptyLabel = document.getElementById('uploads-empty-label');
-    const clearFilter = document.getElementById('uploads-clear-filter');
-
-    emptyRow.hidden = visibleRows;
-    emptyLabel.innerText = activeUploadFilter === 'all'
-        ? 'No uploads yet'
-        : `No ${activeUploadFilter} uploads found`;
-    clearFilter.hidden = activeUploadFilter === 'all';
-    document.getElementById('uploads-filter-label').innerText = uploadFilterLabels[activeUploadFilter];
-
-    document.querySelectorAll('[data-upload-filter]').forEach(button => {
-        const isActive = button.dataset.uploadFilter === activeUploadFilter;
-        button.classList.toggle('is-active', isActive);
-        button.setAttribute('aria-pressed', String(isActive));
-    });
-}
-
-async function loadTransactions(shouldAnimate) {
-    try {
-        let url = '/api/transactions';
-
-        if (lastFetchedDate) {
-            url += `?start_date=${encodeURIComponent(lastFetchedDate)}`;
-        }
-
-        const response = await fetch(url);
-
-        if (!response.ok)
-            throw new Error(`HTTP error! status: ${response.status}`);
-
-        const data = await response.json();
-
-        if (!data.length) return;
-
-        const tbody = document.getElementById('uploads-tbody');
-
-        for (let i = 0; i < data.length; i++) {
-            const tx = data[i];
-
-            if (seenTransactions.has(tx.id)) continue;
-            seenTransactions.add(tx.id);
-
-            let statusClass = '';
-            let iconStatus = 'failed';
-            let icon = '';
-
-            if (tx.is_successful && !tx.is_duplicate) {
-                statusClass = 'success-row';
-                icon = 'fa-circle-check';
-                iconStatus = 'success';
-                success++;
-            } else if (tx.is_duplicate) {
-                statusClass = 'duplicate-row';
-                icon = 'fa-circle-xmark';
-                iconStatus = 'duplicate';
-                duplicate++;
-            } else if (tx.is_failed) {
-                statusClass = 'failed-row';
-                icon = 'fa-circle-xmark';
-                iconStatus = 'failed';
-                failed++;
-            }
-
-            const row = document.createElement('tr');
-            row.classList.add(statusClass);
-            row.dataset.status = iconStatus;
-            if (shouldAnimate) {
-                row.classList.add('new-row');
-            }
-
-            const amount = new Intl.NumberFormat('en-AU', {
-                style: 'currency',
-                currency: 'AUD'
-            }).format(tx.amount);
-
-            row.innerHTML = `
-                <td>${tx.date}</td>
-                <td>${tx.description}</td>
-                <td>${amount}</td>
-                <td>${mapped_accounts.find(a => a.id === tx.account_id)?.name || 'Unknown'}</td>
-                <td class="status ${iconStatus}" title="${tx.message || ''}">
-                    <i class="fa-solid ${icon}"></i>
-                </td>
-            `;
-
-            tbody.prepend(row);
-            applyUploadFilter();
-
-            total++;
-
-            if (shouldAnimate) {
-                await new Promise(r => setTimeout(r, 120));
-            }
-        }
-
-        document.getElementById('uploads-total').innerText = total;
-        document.getElementById('uploads-success').innerText = success;
-        document.getElementById('uploads-failed').innerText = failed;
-        document.getElementById('uploads-duplicate').innerText = duplicate;
-
-        const newest = data.reduce((max, tx) => {
-            return tx.created_at > max ? tx.created_at : max;
-        }, lastFetchedDate || data[0].created_at);
-
-        lastFetchedDate = newest;
-
-    } catch (error) {
-        console.error('Failed to load transactions', error);
-    }
-}
-
 async function saveAccount() {
     const form = document.getElementById('accountForm');
     const formData = new FormData(form);
@@ -188,24 +53,9 @@ async function saveAccount() {
 
 document.addEventListener('DOMContentLoaded', () => {
     updateStats();
-    document.querySelectorAll('[data-upload-filter]').forEach(button => {
-        button.addEventListener('click', () => {
-            const selectedFilter = button.dataset.uploadFilter;
-            activeUploadFilter = selectedFilter === activeUploadFilter
-                ? 'all'
-                : selectedFilter;
-            applyUploadFilter();
-        });
-    });
-    document.getElementById('uploads-clear-filter').addEventListener('click', () => {
-        activeUploadFilter = 'all';
-        applyUploadFilter();
-    });
     populateSureAccountNames();
-    loadTransactions(false);
     loadAccountSync();
 
-    setInterval(() => loadTransactions(true), pollingInterval);
     setInterval(loadAccountSync, pollingInterval);
 });
 

@@ -1,0 +1,172 @@
+from datetime import datetime, timedelta
+from importlib import import_module
+
+import pytest
+from bs4 import BeautifulSoup
+from fastapi.testclient import TestClient
+from sqlmodel import Session
+
+from core.db import get_engine
+from core.models.transaction_db import Transaction
+
+NOW = datetime(2026, 12, 6, 8)
+EXACT = "9007199254740993.0100000001"
+AUTH = ("invented-viewer", "only-for-paging-tests")
+
+
+class StubSure:
+    def get_accounts(self):
+        return []
+
+
+@pytest.fixture
+def client(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'pagination.db'}")
+    monkeypatch.setenv("DASHBOARD_USERNAME", AUTH[0])
+    monkeypatch.setenv("DASHBOARD_PASSWORD", AUTH[1])
+    web = import_module("web.app")
+    monkeypatch.setattr(web, "api_client", StubSure())
+    with TestClient(web.app) as test_client:
+        yield test_client
+    get_engine().dispose()
+
+
+def add_row(name, *, created_at=NOW, success=True, duplicate=False):
+    with Session(get_engine()) as session:
+        row = Transaction(
+            account_id=111,
+            date="2026-12-06",
+            description=name,
+            currency="USD",
+            nature="expense",
+            amount=EXACT,
+            created_at=created_at,
+            is_successful=success,
+            is_duplicate=duplicate,
+        )
+        session.add(row)
+        session.commit()
+        return row.id
+
+
+def test_api_keyset_stable_for_legacy_ties_and_new_arrivals(client):
+    first = add_row("oldest")
+    second = add_row("legacy representation")
+    third = add_row("one microsecond later", created_at=NOW + timedelta(microseconds=1))
+    with get_engine().begin() as connection:
+        connection.exec_driver_sql(
+            'UPDATE "transaction" SET created_at = ? WHERE id = ?',
+            ("2026-12-06 08:00:00", second),
+        )
+
+    params = {"limit": 1, "order": "newest"}
+    first_page = client.get("/api/transactions", params=params, auth=AUTH)
+    assert first_page.headers["cache-control"] == "no-store"
+    assert [row["id"] for row in first_page.json()] == [third]
+    cursor = first_page.headers["x-next-cursor"]
+    add_row("new arrival", created_at=NOW + timedelta(seconds=1))
+    current = client.get(
+        "/api/transactions", params={**params, "cursor": cursor}, auth=AUTH
+    )
+    assert [row["id"] for row in current.json()] == [second]
+    assert current.json()[0]["amount"] == EXACT
+    last = client.get(
+        "/api/transactions",
+        params={**params, "cursor": current.headers["x-next-cursor"]},
+        auth=AUTH,
+    )
+    assert [row["id"] for row in last.json()] == [first]
+    assert "x-next-cursor" not in last.headers
+    ascending = client.get("/api/transactions", params={"limit": 2}, auth=AUTH)
+    assert [row["id"] for row in ascending.json()] == [first, second]
+
+
+def test_api_applies_dates_and_status_before_limit_and_binds_cursor(client):
+    add_row("exclusive start", created_at=NOW - timedelta(seconds=1), success=False)
+    older = add_row("failure one", success=False)
+    newer = add_row("failure two", success=False)
+    add_row("duplicate", success=False, duplicate=True)
+    add_row("success")
+    add_row("past end", created_at=NOW + timedelta(seconds=1), success=False)
+    params = {
+        "start_date": "2026-12-06T02:59:59-05:00",
+        "end_date": "2026-12-06T08:00:00Z",
+        "status": "failed",
+        "limit": 1,
+    }
+    result = client.get("/api/transactions", params=params, auth=AUTH)
+    assert [row["id"] for row in result.json()] == [older]
+    cursor = result.headers["x-next-cursor"]
+    last = client.get(
+        "/api/transactions", params={**params, "cursor": cursor}, auth=AUTH
+    )
+    assert [row["id"] for row in last.json()] == [newer]
+    switched = client.get(
+        "/api/transactions",
+        params={**params, "cursor": cursor, "status": "duplicate"},
+        auth=AUTH,
+    )
+    assert switched.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"limit": 0},
+        {"limit": 201},
+        {"limit": "not-an-integer"},
+        {"cursor": "not a cursor"},
+        {"cursor": "a" * 513},
+        {"start_date": "bad-date"},
+        {"start_date": "2026-12-07", "end_date": "2026-12-06"},
+        {"status": "invalid"},
+    ],
+)
+def test_invalid_api_queries_return_422(client, params):
+    assert client.get("/api/transactions", params=params, auth=AUTH).status_code == 422
+
+
+def test_default_api_page_is_bounded(client):
+    with Session(get_engine()) as session:
+        session.add_all(
+            [
+                Transaction(
+                    account_id=111,
+                    date="2026-12-06",
+                    description=f"synthetic {i}",
+                    currency="USD",
+                    nature="expense",
+                    amount="1.25",
+                    created_at=NOW,
+                )
+                for i in range(52)
+            ]
+        )
+        session.commit()
+    page = client.get("/api/transactions", auth=AUTH)
+    assert len(page.json()) == 50
+    assert page.headers["x-next-cursor"]
+
+
+def test_dashboard_paginates_server_side_preserves_exact_text_and_auth(client):
+    add_row("older success")
+    add_row("<synthetic newest success>")
+    add_row("failure", success=False)
+    assert client.get("/?status=success&limit=1").status_code == 401
+    assert client.get("/api/transactions?limit=1").status_code == 401
+
+    result = client.get("/?status=success&limit=1", auth=AUTH)
+    assert result.status_code == 200
+    assert result.headers["cache-control"] == "no-store"
+    assert "&lt;synthetic newest success&gt;" in result.text
+    assert EXACT in result.text
+    dom = BeautifulSoup(result.text, "html.parser")
+    assert len(dom.select("#uploads-tbody tr[data-status]")) == 1
+    assert not dom.select("#uploads-tbody tr[data-status=failed]")
+    older = client.get(dom.select_one("#uploads-older")["href"], auth=AUTH)
+    assert "older success" in older.text
+    assert "&lt;synthetic newest success&gt;" not in older.text
+    older_dom = BeautifulSoup(older.text, "html.parser")
+    assert older_dom.select_one("#uploads-older") is None
+    reset = client.get(older_dom.select_one("#uploads-newest")["href"], auth=AUTH)
+    assert "&lt;synthetic newest success&gt;" in reset.text
