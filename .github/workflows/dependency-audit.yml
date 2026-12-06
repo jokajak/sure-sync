@@ -20,10 +20,19 @@ jobs:
   audit:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, postgresql]
+    env:
+      AUDIT_VARIANT: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
       - name: Audit locked Python dependencies
         shell: bash
         run: |
@@ -31,8 +40,14 @@ jobs:
           trap 'rm -rf "$work"' EXIT
           python3 -m venv "$work/venv"
           "$work/venv/bin/python" -m pip install --disable-pip-version-check 'pip-audit==2.10.1'
+          # Audit the hash-pinned lock that this image variant installs.
+          case "$AUDIT_VARIANT" in
+            default) lock=requirements.lock ;;
+            postgresql) lock=requirements-postgres.lock ;;
+            *) exit 2 ;;
+          esac
           rc=0
-          "$work/venv/bin/pip-audit" --strict --disable-pip --require-hashes -r requirements.lock -r requirements-postgres.lock --format json --output "$work/result.json" >/dev/null 2>&1 || rc=$?
+          "$work/venv/bin/pip-audit" --strict --disable-pip --require-hashes -r "$lock" --format json --output "$work/result.json" >/dev/null 2>&1 || rc=$?
           if [[ "$rc" -gt 1 ]] || ! jq -e '.dependencies | type == "array"' "$work/result.json" >/dev/null 2>&1; then
             echo "::error::Python dependency scan did not complete."
             exit 1
@@ -41,6 +56,11 @@ jobs:
             echo "::error::Python dependency scan failed without validated findings."
             exit 1
           fi
+          if [[ "$AUDIT_VARIANT" == postgresql ]] && ! jq -e 'any(.dependencies[]; .name == "psycopg" and (.version | type == "string"))' "$work/result.json" >/dev/null; then
+            echo "::error::Optional PostgreSQL dependency was not resolved."
+            exit 1
+          fi
+          printf '%s: ' "$AUDIT_VARIANT"
           # Print public advisory IDs only; do not publish raw scanner reports.
           jq -r '[.dependencies[].vulns[]?.id] | unique | sort | if length == 0 then "Python audit: no known advisories." else "Python advisories (review): " + join(", ") end' "$work/result.json"
       - name: Build and audit worker and web images
@@ -56,13 +76,19 @@ jobs:
           tar -xzf "$work/$name" -C "$work" trivy
           mkdir "$work/context"
           git archive HEAD | tar -xf - -C "$work/context"
+          case "$AUDIT_VARIANT" in
+            default) build_args=() ;;
+            postgresql) build_args=(--build-arg INSTALL_POSTGRES=true) ;;
+            *) exit 2 ;;
+          esac
           for target in worker-stage web-stage; do
-            docker build --pull --target "$target" -t "sure-sync-audit:$target" "$work/context"
-            docker save -o "$work/image.tar" "sure-sync-audit:$target"
+            image="sure-sync-audit:$AUDIT_VARIANT-$target"
+            docker build --pull "${build_args[@]}" --target "$target" -t "$image" "$work/context"
+            docker save -o "$work/image.tar" "$image"
             (cd "$work" && ./trivy image --input image.tar --scanners vuln --pkg-types os,library \
               --severity HIGH,CRITICAL --format json --output result.json --exit-code 0)
             jq -e '.Results | type == "array"' "$work/result.json" >/dev/null
-            printf '%s: ' "$target"
+            printf '%s/%s: ' "$AUDIT_VARIANT" "$target"
             jq -r '[.Results[].Vulnerabilities[]?.VulnerabilityID] | unique | sort | if length == 0 then "no HIGH/CRITICAL advisories." else "HIGH/CRITICAL advisories (review): " + join(", ") end' "$work/result.json"
             rm "$work/image.tar" "$work/result.json"
           done
