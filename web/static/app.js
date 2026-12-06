@@ -71,18 +71,46 @@ function closeModal() {
     document.getElementById("modal").style.display = "none";
 }
 
+// Delete confirmation modal (#78). The row is only removed after the server
+// confirms the delete, never when the user cancels or the request fails.
+let pendingDelete = null;
+
+function openDeleteModal(id, btn) {
+    pendingDelete = { id, btn };
+    document.getElementById("deleteModal").style.display = "flex";
+}
+
+function closeDeleteModal() {
+    pendingDelete = null;
+    document.getElementById("deleteModal").style.display = "none";
+}
+
+async function confirmDelete() {
+    if (!pendingDelete) return;
+    const { id, btn } = pendingDelete;
+    closeDeleteModal();
+    if (await deleteAccount(id)) deleteRow(btn);
+}
+
+// Resolve true only when the server confirms the delete: a 2xx response that
+// was not redirected, whose JSON body is exactly {"success": true}. The route
+// answers 200 with {"success": false} when nothing was deleted (#81).
 async function deleteAccount(id) {
-    if (!confirm("Are you sure you want to delete this account?")) return;
-
-    const response = await fetch(`/api/accounts/${id}`, {
-        method: 'DELETE'
-    });
-
-    if (response.ok) {
-        location.reload(); // Refresh the page to remove the row
-    } else {
-        alert("Failed to delete account.");
+    let confirmed = false;
+    try {
+        const response = await fetch(`/api/accounts/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+            redirect: 'manual'
+        });
+        if (response.ok && !response.redirected && response.type !== 'opaqueredirect') {
+            const body = await response.json();
+            confirmed = body !== null && typeof body === 'object' && body.success === true;
+        }
+    } catch (error) {
+        confirmed = false;
     }
+    if (!confirmed) alert("Failed to delete account.");
+    return confirmed;
 }
 
 // Delete with animation
@@ -101,6 +129,13 @@ var modal = document.getElementById("modal");
 if(modal) {
     modal.addEventListener("click", function(e) {
         if (e.target === this) closeModal();
+    });
+}
+
+var deleteModal = document.getElementById("deleteModal");
+if (deleteModal) {
+    deleteModal.addEventListener("click", function(e) {
+        if (e.target === this) closeDeleteModal();
     });
 }
 
