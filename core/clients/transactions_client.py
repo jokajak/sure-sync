@@ -1,4 +1,5 @@
-from core.helpers.logger import log
+from core.helpers.logger import log, log_sensitive
+from core.helpers.redact import mask_account
 import re
 from core.models.transaction import Transaction
 from core.models.creation_result import CreationResult
@@ -115,13 +116,18 @@ class TransactionsClient:
     def create(self, transaction: Transaction) -> CreationResult:
         required = [transaction.account_id, transaction.date, transaction.amount, transaction.name]
         if not all(required):
-            log(f"[ERROR] Missing required transaction fields: {required}")
+            missing = [n for n, v in zip(("account_id", "date", "amount", "name"), required) if not v]
+            log(f"txn.invalid missing={','.join(missing)}")
+            log_sensitive(f"Missing required transaction fields: {required}")
             return CreationResult(is_successful=False, is_duplicate=False, message="Missing required transaction fields"), 
             #raise ValueError("Missing required transaction fields")
         
         # checking if the transaction exists
         if self.exists(transaction):
-            log(
+            # Default log: event code + masked account only. Payee, amount
+            # and date are written only with LOG_SENSITIVE=true.
+            log(f"txn.duplicate account={mask_account(transaction.account_id)}")
+            log_sensitive(
                 f"[DUPLICATE] Transaction skipped | "
                 f"Account: {transaction.account_id} | "
                 f"Date: {transaction.date} | "
@@ -133,7 +139,7 @@ class TransactionsClient:
             return CreationResult(is_successful=True, is_duplicate=True, message="Duplicate transaction")
 
         payload = {"transaction": transaction.to_json()}
-        log(
+        log_sensitive(
             f"[CREATE] Creating transaction | "
             f"Account: {transaction.account_id} | "
             f"Date: {transaction.date} | "
@@ -143,6 +149,7 @@ class TransactionsClient:
         )
 
         response = self.base.post("/transactions", json=payload)
-        log(f"Transaction created: {response}")
+        log(f"txn.create ok account={mask_account(transaction.account_id)}")
+        log_sensitive(f"Transaction created: {response}")
         #return response.get("transaction", response)
         return CreationResult(is_successful=True, is_duplicate=False, message="Transaction created successfully")

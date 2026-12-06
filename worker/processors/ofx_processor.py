@@ -1,5 +1,6 @@
 import os
-from core.helpers.logger import log
+from core.helpers.errors import UnmappedAccountError, UnsupportedFileError, classify_error
+from core.helpers.logger import log, log_sensitive
 from core.helpers.redact import mask_account_key
 from core.services.transaction_service import create_transaction
 from core.services.account_service import upsert_account_sync
@@ -33,7 +34,7 @@ class OFXProcessor:
             log(f"Parsed data from {file_name}")
 
             if not parsed_data:
-                raise ValueError("No transactions found")
+                raise UnsupportedFileError("no transactions found")
 
             mapped_transactions = []
 
@@ -47,7 +48,7 @@ class OFXProcessor:
                 if not mapping:
                     masked_key = mask_account_key(key)
                     log(f"Account {masked_key} not mapped. Skipping.")
-                    raise ValueError(f"Account {masked_key} is not mapped")
+                    raise UnmappedAccountError(f"account {masked_key} is not mapped")
 
 
                 mapped_transactions.append({
@@ -74,6 +75,8 @@ class OFXProcessor:
                 account_ids=list(sure_account_ids)
             )
 
+            created = duplicates = rejected = 0
+
             for item in mapped_transactions:
                 data = item["data"]
                 mapping = item["mapping"]
@@ -86,6 +89,12 @@ class OFXProcessor:
                     data=data)
 
                 result = self.api_client.create_transaction(transaction=transaction)
+                if getattr(result, "is_duplicate", False):
+                    duplicates += 1
+                elif getattr(result, "is_successful", False):
+                    created += 1
+                else:
+                    rejected += 1
                 create_transaction(mapping.id, transaction, result)
                 upsert_account_sync(mapping.id) 
 
@@ -101,24 +110,19 @@ class OFXProcessor:
                 )
             )
 
+            # Counts only: no payees, amounts or account numbers.
+            log(
+                f"file.processed transactions={len(mapped_transactions)} "
+                f"created={created} duplicates={duplicates} rejected={rejected}"
+            )
             self.stats.on_success(file_name, os.path.join(DATA_PATH, "stats.json"))
 
-        except ValueError as e:
-            log(f"Unsupported file {file_name}: {e}")
-            move(
-                file_path,
-                archive_file(
-                    FAILED_DIR,
-                    bank_name,
-                    account_name,
-                    file_name
-                )
-            )
-
-            self.stats.on_failure(file_name, e, os.path.join(DATA_PATH, "stats.json"))
-
         except Exception as e:
-            log(f"Error processing {file_name}: {e}")
+            # Exception text may contain payees, amounts, account numbers or
+            # full API URLs: keep it out of default logs and stats.json.
+            category = classify_error(e)
+            log(f"file.failed file={file_name} error={category}")
+            log_sensitive(f"Error processing {file_name}: {type(e).__name__}: {e}")
             move(
                 file_path,
                 archive_file(
@@ -129,4 +133,4 @@ class OFXProcessor:
                 )
             )
 
-            self.stats.on_failure(file_name, e, os.path.join(DATA_PATH, "stats.json"))
+            self.stats.on_failure(file_name, category, os.path.join(DATA_PATH, "stats.json"))

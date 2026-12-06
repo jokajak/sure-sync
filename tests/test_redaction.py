@@ -116,10 +116,8 @@ def test_stats_on_failure_stores_redacted_error(tmp_path):
     )
     stats.on_failure("statement_12345678.ofx", err, path)
 
-    assert "Grocery" not in stats.last_error
-    assert "9876543210" not in stats.last_error
-    assert API_KEY not in stats.last_error
-    assert f"{MASK}3210" in stats.last_error
+    # Only a safe category is stored, never the exception text.
+    assert stats.last_error == "internal_error"
     assert "12345678" not in stats.last_file
 
     with open(path, encoding="utf-8") as f:
@@ -141,6 +139,7 @@ def test_stats_load_redacts_legacy_unredacted_error(tmp_path):
     loaded = AppStats.load(str(path))
     assert "Payee" not in loaded.last_error
     assert "1234567890" not in loaded.last_error
+    assert loaded.last_error == "legacy_error"
 
 
 def _mapping(bank_id, account_id, sure_account_id):

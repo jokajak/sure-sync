@@ -58,16 +58,44 @@ def read_json(file_path: str) -> dict:
         log(f"Error reading JSON from {file_path}: {e}")
         return {}
 
+_UNSAFE_PATH_CHARS = ("/", "\\", "\x00")
+
+
+def safe_path_component(value, default: str = "unknown") -> str:
+    """Turn ``value`` into a single, harmless path component.
+
+    ``bank_name``/``account_name`` are user-controlled (settable through the
+    dashboard API), so path separators and NUL bytes are replaced, other
+    control characters dropped, and empty/``.``/``..`` values replaced by
+    ``default``. The result can never escape the directory it is joined to.
+    """
+    if value is None:
+        return default
+    text = str(value)
+    for ch in _UNSAFE_PATH_CHARS:
+        text = text.replace(ch, "_")
+    text = "".join(c for c in text if c.isprintable()).strip()
+    if text in ("", ".", ".."):
+        return default
+    return text[:128]
+
+
 def archive_file(base_dir, bank_name, account_name, file_name, from_date=None, to_date=None):
     now = datetime.now()
 
     archive_dir = os.path.join(
         base_dir,
-        bank_name or "unknown",
-        account_name or "unknown",
+        safe_path_component(bank_name),
+        safe_path_component(account_name),
         str(now.year),
         now.strftime("%B")
     )
+
+    # Defence in depth (lexical check): the archive directory must stay
+    # inside base_dir.
+    base_abs = os.path.abspath(base_dir)
+    if os.path.commonpath([base_abs, os.path.abspath(archive_dir)]) != base_abs:
+        raise ValueError("Archive path escapes the base directory")
 
     os.makedirs(archive_dir, exist_ok=True)
 
@@ -80,7 +108,7 @@ def archive_file(base_dir, bank_name, account_name, file_name, from_date=None, t
         new_file_name = f"Transactions {date_range}{ext}"
     else:
         timestamp = now.strftime("%Y%m%d_%H%M%S")
-        new_file_name = f"Failed {timestamp} {file_name}"
+        new_file_name = f"Failed {timestamp} {safe_path_component(os.path.basename(str(file_name)), 'file')}"
 
     return os.path.join(
         archive_dir,

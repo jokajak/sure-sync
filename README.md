@@ -32,6 +32,15 @@ The current release includes a web dashboard for live status, processing statist
 - **web (optional)** – Provides monitoring, logs, and account mapping UI.
 > View the latest Docker image: [ghcr.io/shrestha-bishal/sure-sync-web:latest](https://ghcr.io/shrestha-bishal/sure-sync-web:latest)
 
+> [!IMPORTANT]
+> The published images above (`ghcr.io/shrestha-bishal/...`, also referenced
+> in `docker-compose.yml`) are built from the upstream project and **do not
+> include this fork's local-data hardening** (log redaction, safe dashboard
+> error stats, dashboard authentication, non-root/0600 file handling, archive
+> path sanitisation). Until this fork publishes its own images, build them from
+> this repository (`docker compose -f docker-compose.dev.yml up -d --build`).
+> See [docs/security.md](./docs/security.md#container-images).
+
 ## Deployment Modes
 ### **Standalone Mode (worker)**: 
 Runs only the ingestion worker without the UI.

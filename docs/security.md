@@ -4,6 +4,26 @@ Sure Sync processes raw bank statements and holds an API key with read/write
 access to your Sure instance. This page describes how that data is protected
 by default and what you should do as an operator.
 
+## Container images
+
+The protections described on this page exist only in code built from **this
+repository**. The published upstream images referenced in
+`docker-compose.yml` and the README (`ghcr.io/shrestha-bishal/sure-sync-worker`,
+`ghcr.io/shrestha-bishal/sure-sync-web`, `ghcr.io/shrestha-bishal/sure-sync`)
+do **not** include them: with those images, logs contain payees, amounts and
+raw API replies, the dashboard shows raw error text, there is no dashboard
+authentication, and files are created with default permissions.
+
+Until this fork publishes its own images, build locally:
+
+```bash
+docker compose -f docker-compose.dev.yml up -d --build
+```
+
+(or `docker build --target worker-stage -t sure-sync-worker .` and
+`--target web-stage` for the web image, then point `docker-compose.yml` at
+them).
+
 ## Network calls
 
 The worker and the dashboard make **no third-party network calls**. The only
@@ -48,26 +68,64 @@ sent to telemetry, analytics or update services.
 
 ## Log redaction
 
-All messages written through the shared `log()` helper are redacted by default:
+By default the worker logs **event codes and counts**, not transaction data:
+
+```text
+txn.create ok account=••••1a2b
+txn.duplicate account=••••1a2b
+file.processed transactions=12 created=11 duplicates=1 rejected=0
+file.failed file=statement.ofx error=sure_api_error:422
+```
+
+Payees, amounts, dates of individual transactions and raw Sure API replies
+are never written by default. In addition, every message written through the
+shared `log()` helper is redacted:
 
 - digit runs of 6 or more (account / routing numbers) are masked to the last 4
-  digits, e.g. `123456789` -> `••••6789`; dates (`2026-01-05`) and normal
-  amounts (`1234.56`) are left intact;
+  digits, e.g. `123456789` -> `••••6789`; dates (`2026-01-05`) are left intact;
 - URL query strings are removed (`...transactions?[REDACTED]`), because Sure
   API errors include payees, amounts and dates in the query string;
 - the API key is always removed.
 
-Account mapping keys and Sure account ids are logged masked. The last error
-shown on the dashboard (`stats.json` `last_error`) and the last file name are
-stored redacted the same way.
+Account mapping keys and Sure account ids are logged masked.
 
-Detailed transaction data (payee, amount, raw API responses) should be logged
-with `log_sensitive()`, which only emits output when `LOG_SENSITIVE=true`.
-Only enable this temporarily for debugging, and treat such logs as sensitive.
+### `LOG_SENSITIVE`
 
-> Note for contributors: new code that logs transaction details must use
-> `log_sensitive()` rather than `log()`. Some existing transaction-client log
-> lines still include payee/amount details and are being migrated.
+Set `LOG_SENSITIVE=true` to additionally log `[SENSITIVE]` lines with the
+transaction details (payee, amount, date, raw API reply) and full exception
+text. These lines still go through the redaction above (account numbers
+masked, URL query strings and the API key removed). Only enable this
+temporarily for debugging, and treat such logs as sensitive.
+
+> Note for contributors: never log transaction details or exception text with
+> `log()`; use `log_sensitive()`.
+
+## Dashboard error stats (`stats.json`, `/api/stats`)
+
+`stats.json` is served by the dashboard, so the worker stores only a safe
+error **category** for the last failure, never exception text:
+
+| `last_error` | Meaning |
+|---|---|
+| `unsupported_file: no transactions found` | File parsed but contained no transactions |
+| `unmapped_account: account ••••0001:••••1234 is not mapped` | No mapping for the statement's account (masked) |
+| `parse_error` | The statement could not be parsed |
+| `sure_api_error:<HTTP status>` (or `:timeout`, `:connection`) | The Sure API rejected or failed a request |
+| `internal_error` | Anything else; see the worker log (with `LOG_SENSITIVE=true` for details) |
+| `legacy_error` | Free-text error written by an older release, hidden |
+
+The last file name is stored redacted (long digit runs masked), because bank
+download names often contain account numbers.
+
+## Archive paths
+
+Processed and failed statements are archived under
+`<CONSUME_PATH>/{processed,failed}/<bank name>/<account name>/<year>/<month>/`.
+Bank and account names come from the account mapping (editable through the
+dashboard API), so they are sanitised into a single path component: `/`, `\`
+and NUL become `_`, control characters are dropped, and empty, `.` or `..`
+names become `unknown`. Archives can never be written outside the
+`processed`/`failed` directories.
 
 ## Container user and file permissions
 

@@ -1,5 +1,6 @@
 from dataclasses import dataclass, asdict, field
 from core.helpers.file import read_json, write_json
+from core.helpers.errors import classify_error, sanitize_stored_error
 from core.helpers.redact import redact_text
 from typing import List
 from datetime import datetime
@@ -79,8 +80,9 @@ class AppStats:
             metrics=metric_obj,
             accounts=accounts,
             last_file=redact_text(stats_data.get("last_file", "-")),
-            # Redact on load too: older versions stored raw error text.
-            last_error=redact_text(stats_data.get("last_error", "-"))
+            # Older versions stored raw exception text: keep only known
+            # categories (still redacted), never free text.
+            last_error=redact_text(sanitize_stored_error(stats_data.get("last_error", "-")))
         )         
 
     def on_success(self, file_name: str, file_path: str):
@@ -90,14 +92,21 @@ class AppStats:
         self.last_error = "-"
         self.save(file_path)
 
-    def on_failure(self, file_name: str, error: Exception, file_path: str):
+    def on_failure(self, file_name: str, error, file_path: str):
+        """Record a failed file.
+
+        ``error`` should be a safe category string from
+        ``core.helpers.errors.classify_error`` (e.g. ``parse_error`` or
+        ``sure_api_error:500``). If an exception is passed it is classified
+        here: raw exception text (API URLs with payees/amounts in the query,
+        account numbers) is never stored, because stats.json is served by
+        the dashboard at /api/stats.
+        """
         self.metrics.processed += 1
         self.metrics.failed += 1
         self.last_file = redact_text(file_name)
-        # Errors (e.g. requests.HTTPError) can embed full API URLs with
-        # payees/amounts in the query string, and account numbers. stats.json
-        # is served by the dashboard, so only keep redacted text.
-        self.last_error = redact_text(str(error))
+        category = error if isinstance(error, str) else classify_error(error)
+        self.last_error = redact_text(category)
         self.save(file_path)
 
     def save(self, file_path: str):
