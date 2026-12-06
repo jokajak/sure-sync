@@ -23,6 +23,13 @@ ARCHIVE_ERROR = "archive_error"
 ARCHIVE_UNAVAILABLE = f"{ARCHIVE_ERROR}:unavailable"
 # Archiving failed; the input file was left in place.
 ARCHIVE_NOT_REMOVED = f"{ARCHIVE_ERROR}:not_removed"
+# The Sure server did not honour the source/external_id idempotency contract
+# (#7): a create response did not echo the external_id and source sent.
+SURE_IDEMPOTENCY_UNSUPPORTED = "sure_idempotency_unsupported"
+# The capability probe could not confirm idempotency; nothing was sent.
+SURE_IDEMPOTENCY_NOT_CONFIRMED = f"{SURE_IDEMPOTENCY_UNSUPPORTED}:probe"
+# A transaction failed local validation before any request was made.
+INVALID_TRANSACTION = "invalid_transaction"
 
 
 class SafeError(ValueError):
@@ -114,6 +121,8 @@ SAFE_ERROR_RE = re.compile(
             re.escape(INTERNAL_ERROR),
             re.escape(ARCHIVE_ERROR) + r"(?::(?:unavailable|not_removed))?",
             re.escape(LEGACY_ERROR),
+            re.escape(SURE_IDEMPOTENCY_UNSUPPORTED) + r"(?::probe)?",
+            re.escape(INVALID_TRANSACTION),
         )
     )
 )
@@ -135,3 +144,31 @@ def sanitize_stored_error(value) -> str:
     if value is None or value == "":
         return "-"
     return value if is_safe_error_code(value) else LEGACY_ERROR
+
+
+# Final states of an idempotent delivery (``TransactionsClient.
+# deliver_with_retry``): fixed words, or ``failed:`` followed by a code from
+# the closed ``last_error`` grammar above.
+DELIVERY_CREATED = "created"
+DELIVERY_EXISTING = "existing"
+DELIVERY_AMBIGUOUS = "ambiguous"
+DELIVERY_FAILED_PREFIX = "failed:"
+
+
+def delivery_failed(code: str) -> str:
+    """``failed:<code>`` for a safe ``code``; unsafe codes become ``internal_error``."""
+    return DELIVERY_FAILED_PREFIX + (
+        code if is_safe_error_code(code) else INTERNAL_ERROR
+    )
+
+
+def is_safe_delivery_state(value) -> bool:
+    """True if ``value`` is a valid final delivery state."""
+    if not isinstance(value, str):
+        return False
+    if value in (DELIVERY_CREATED, DELIVERY_EXISTING, DELIVERY_AMBIGUOUS):
+        return True
+    if value.startswith(DELIVERY_FAILED_PREFIX):
+        code = value[len(DELIVERY_FAILED_PREFIX) :]
+        return code != "-" and is_safe_error_code(code)
+    return False
