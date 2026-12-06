@@ -1,9 +1,10 @@
 # Database configuration and upgrades
 
-Without `DATABASE_URL`, local runs use SQLite at `DATA_PATH/sure-sync.db`.
-`DATA_PATH` defaults to `./data` locally; the Compose services use the shared
-`/app/data` mount. Set an absolute `DATA_PATH` when launching the worker and
-dashboard from different working directories.
+Without `DATABASE_URL`, the worker and dashboard continue to use SQLite at
+`DATA_PATH/sure-sync.db`, defaulting to `/app/data/sure-sync.db` as before.
+The Compose services share that mount. For a local run outside the container,
+set `DATA_PATH` to a writable, absolute path. Use the same value for any worker
+and dashboard processes sharing the database.
 
 For PostgreSQL, install `requirements-postgres.txt` in addition to the base
 requirements (or build the development Compose images with the

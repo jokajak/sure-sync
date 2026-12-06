@@ -11,6 +11,8 @@ from sqlalchemy.engine import URL, Engine, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlmodel import create_engine
 
+from core.config import DEFAULT_DATA_PATH
+
 
 def database_url() -> URL:
     configured = os.getenv("DATABASE_URL")
@@ -20,7 +22,9 @@ def database_url() -> URL:
         except ArgumentError:
             raise ValueError("DATABASE_URL is not a valid SQLAlchemy URL") from None
     else:
-        data_path = Path(os.getenv("DATA_PATH") or "data").expanduser().resolve()
+        data_path = (
+            Path(os.getenv("DATA_PATH") or DEFAULT_DATA_PATH).expanduser().resolve()
+        )
         url = URL.create("sqlite", database=str(data_path / "sure-sync.db"))
 
     if url.drivername in {"postgres", "postgresql"}:

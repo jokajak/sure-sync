@@ -43,10 +43,15 @@ def test_legacy_sqlite_preserves_rows_on_repeated_startup(monkeypatch, tmp_path)
     assert get_accounts()[0].bank_name == "Synthetic Bank"
 
 
-def test_fresh_sqlite_default_serializes_startup(monkeypatch, tmp_path):
+def test_default_sqlite_url_preserves_existing_app_directory(monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("DATA_PATH", raising=False)
-    monkeypatch.chdir(tmp_path)
+    assert database_url().database == "/app/data/sure-sync.db"
+
+
+def test_fresh_sqlite_serializes_startup(monkeypatch, tmp_path):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATA_PATH", str(tmp_path / "data"))
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda _: init_db(), range(2)))
