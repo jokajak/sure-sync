@@ -91,10 +91,10 @@ class Plan:
     unconfirmed_canonical_ids: tuple[str, ...]
 
 
-def _ref_key(item: Observation | Canonical) -> tuple[str, str] | None:
+def _ref_key(item: Observation | Canonical) -> tuple[str, str, str] | None:
     if item.stable_ref is None:
         return None
-    return item.fingerprint.account, item.stable_ref
+    return item.fingerprint.account, item.fingerprint.currency, item.stable_ref
 
 
 def _date_key(fingerprint: Fingerprint, offset: int = 0) -> tuple:
@@ -114,7 +114,8 @@ def plan_reconciliation(
 ) -> Plan:
     """Return a decision for every row, in input order, with no side effects.
 
-    Stable IDs are account-scoped and take priority across the entire batch.
+    Stable IDs are scoped to account and currency and take priority across the
+    entire batch.
     Match content multiplicity only within declared complete coverage. With
     no candidates, an otherwise valid row is new. Date drift never auto-matches.
     """
