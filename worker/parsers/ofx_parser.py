@@ -1,23 +1,61 @@
-from codecs import BOM_UTF8
+import re
+from codecs import BOM_UTF8, lookup
 from io import BytesIO
 
 from ofxparse import OfxParser as OfxLibParser
+from ofxparse import OfxParserException
+
+_XML_WHITESPACE = b" \t\r\n"
+_XML_START = re.compile(rb"(?:<\?xml\s|<\?ofx\s|<ofx(?:\s|>))", re.IGNORECASE)
+_XML_DECLARATION = re.compile(rb"<\?xml\s[^?]*\?>", re.IGNORECASE)
+_XML_ENCODING = re.compile(rb"\bencoding\s*=\s*(['\"])([A-Za-z0-9_.-]+)\1")
+_XML_CODECS = frozenset({"ascii", "cp1252", "iso8859-1", "iso8859-15", "utf-8"})
+
+
+def _xml_payload(raw):
+    raw = raw.lstrip(_XML_WHITESPACE)
+    return raw.removeprefix(BOM_UTF8).lstrip(_XML_WHITESPACE)
+
+
+def _xml_encoding(prefix):
+    payload = _xml_payload(prefix)
+    if not _XML_START.match(payload):
+        return None
+
+    declaration = _XML_DECLARATION.match(payload)
+    if re.match(rb"<\?xml\s", payload, re.IGNORECASE) and declaration is None:
+        raise OfxParserException("Invalid or overlong OFX XML declaration")
+    encoding = _XML_ENCODING.search(declaration.group()) if declaration else None
+    try:
+        codec = lookup(encoding.group(2).decode("ascii")).name if encoding else "utf-8"
+    except LookupError:
+        raise OfxParserException("Unsupported OFX XML encoding") from None
+    if codec not in _XML_CODECS:
+        raise OfxParserException("Unsupported OFX XML encoding")
+    if codec != "utf-8" and prefix.lstrip(_XML_WHITESPACE).startswith(BOM_UTF8):
+        raise OfxParserException("Conflicting OFX XML encoding markers")
+    return codec
 
 
 class OfxParser:
     def parse(self, file_path):
-        # Let ofxparse decode legacy SGML statements using their own headers
-        # rather than decoding through the host system's default text codec.
-        with open(file_path, "rb") as f:
-            prefix = f.read(len(BOM_UTF8) + len(b"<?xml"))
-            f.seek(0)
-            if prefix.removeprefix(BOM_UTF8).startswith(b"<?xml"):
-                # ofxparse defaults to ASCII when there are no legacy
-                # headers. Supply the encoding for UTF-8 OFX 2.x XML.
-                xml = f.read().removeprefix(BOM_UTF8)
-                ofx = OfxLibParser.parse(BytesIO(b"ENCODING:UTF-8\n\n" + xml))
+        # Keep ofxparse responsible for SGML and XML statement parsing. Its
+        # input adapter needs a legacy header to avoid ASCII for headerless
+        # files, so use a synthetic one for the normalised XML stream only.
+        with open(file_path, "rb") as source:
+            encoding = _xml_encoding(source.read(16 * 1024))
+            source.seek(0)
+            if encoding is None:
+                ofx = OfxLibParser.parse(source)
             else:
-                ofx = OfxLibParser.parse(f)
+                payload = _xml_payload(source.read())
+                if encoding != "utf-8":
+                    payload = payload.decode(encoding).encode("utf-8")
+                with BytesIO() as stream:
+                    stream.write(b"ENCODING:UTF-8\n\n")
+                    stream.write(payload)
+                    stream.seek(0)
+                    ofx = OfxLibParser.parse(stream)
 
         data = []
         for account in ofx.accounts:
