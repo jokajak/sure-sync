@@ -202,3 +202,87 @@ def test_real_polling_observer_sees_atomic_rename(tmp_path):
         observer.join(timeout=4)
 
     assert final.read_bytes() == COMPLETE
+
+
+@pytest.mark.parametrize(
+    "trailer",
+    [b"<!-- exported -->", b"<?export text=<?style?>\n<!-- finished -->\n"],
+)
+def test_complete_xml_can_have_trailing_comments_and_processing_instructions(
+    tmp_path, clock, trailer
+):
+    path = tmp_path / "xml.qfx"
+    path.write_bytes(b'<?xml version="1.0"?>\n' + COMPLETE + trailer)
+    assert (
+        readiness.wait_for_ready(path, allowed_suffixes=readiness.OFX_FAMILY)
+        is readiness.Readiness.READY
+    )
+
+
+@pytest.mark.parametrize("comment_end", [b"", b" -->\n"])
+def test_marker_inside_xml_comment_is_not_a_closed_root(tmp_path, clock, comment_end):
+    path = tmp_path / "still-copying.ofx"
+    path.write_bytes(b"<OFX>\n<!-- Example text: </OFX>" + comment_end)
+    assert (
+        readiness.wait_for_ready(
+            path, policy=readiness.StabilityPolicy(timeout_seconds=3)
+        )
+        is readiness.Readiness.DEFERRED
+    )
+
+
+@pytest.fixture
+def handler_type(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "worker"))
+    from handlers.ofx_handler import OFXHandler
+
+    return OFXHandler
+
+
+def test_live_handler_rechecks_only_when_deferred_file_changes(
+    tmp_path, clock, handler_type, capsys
+):
+    path = tmp_path / "private-bank-export.ofx"
+    path.write_bytes(b"<OFX>\n")
+    handled = []
+    handler = handler_type(
+        handled.append,
+        tmp_path,
+        policy=readiness.StabilityPolicy(timeout_seconds=3),
+    )
+
+    handler.process_existing_files(tmp_path)
+    assert handled == []
+    assert path.read_bytes() == b"<OFX>\n"
+    observed = capsys.readouterr()
+    assert "intake.deferred" in observed.out
+    assert path.name not in observed.out + observed.err
+    now = clock.now
+
+    for _ in range(5):
+        handler.on_modified(FileModifiedEvent(str(path)))
+    assert clock.now == now
+    assert handled == []
+
+    path.write_bytes(COMPLETE)
+    handler.on_modified(FileModifiedEvent(str(path)))
+    handler.on_created(FileCreatedEvent(str(path)))
+    handler.on_modified(FileModifiedEvent(str(path)))
+    assert handled == [str(path)]
+
+
+def test_live_handler_routes_qfx_atomic_move_and_ignores_temp_create(
+    tmp_path, clock, handler_type
+):
+    temporary = tmp_path / "statement.QFX.part"
+    final = tmp_path / "statement.QFX"
+    temporary.write_bytes(COMPLETE)
+    handled = []
+    handler = handler_type(handled.append, tmp_path)
+
+    handler.on_created(FileCreatedEvent(str(temporary)))
+    assert handled == []
+    temporary.rename(final)
+    handler.on_moved(FileMovedEvent(str(temporary), str(final)))
+    assert handled == [str(final)]
+    assert final.read_bytes() == COMPLETE

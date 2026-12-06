@@ -35,6 +35,7 @@ from core.models.stats import (
     file_label,
     sanitize_stored_file_label,
 )
+from worker.handlers import intake_readiness
 
 # Re-export the worker/dashboard harness fixtures from the regression suite
 # (``ingest`` depends on ``ingest_setup``).
@@ -216,7 +217,7 @@ def test_unparseable_file_is_a_parse_error(ingest, capsys, monkeypatch, sensitiv
 
 def test_empty_statement_is_unsupported_file(ingest, capsys):
     consume, data, sure, client = ingest
-    (consume / "empty.ofx").write_text(f"<OFX>{PAYEE} {AMOUNT} {ACCOUNT_NUMBER}")
+    (consume / "empty.ofx").write_text(f"<OFX>{PAYEE} {AMOUNT} {ACCOUNT_NUMBER}</OFX>")
 
     start_worker()
 
@@ -226,6 +227,33 @@ def test_empty_statement_is_unsupported_file(ingest, capsys):
         json.loads(surfaces["/api/stats"])["last_error"]
         == "unsupported_file: no transactions found"
     )
+
+
+def test_unfinished_inbox_file_stays_private_and_never_reaches_sure(
+    ingest, capsys, monkeypatch
+):
+    consume, data, sure, client = ingest
+    source = consume / "Synthetic Customer Private Export.ofx"
+    source.write_text(f"<OFX>{PAYEE} {AMOUNT} {ACCOUNT_NUMBER}")
+    original = source.read_bytes()
+    now = 0.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(intake_readiness, "sleep", sleep)
+    monkeypatch.setattr(intake_readiness, "monotonic", lambda: now)
+    start_worker()
+
+    assert source.read_bytes() == original
+    assert not sure.lookups and not sure.delivered
+    assert not list((consume / "failed").rglob("*.ofx"))
+    assert not list((consume / "processed").rglob("*.ofx"))
+    surfaces = _surfaces(capsys, data, client)
+    assert "intake.deferred" in surfaces["stdout"]
+    assert source.name not in surfaces["stdout"]
+    _assert_absent(surfaces)
 
 
 def test_archive_path_components_from_api_cannot_escape(ingest, capsys):
