@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 import pytest
 import requests
@@ -21,7 +22,19 @@ from test_ingest_regressions import (
     statement,
 )
 
+from core.helpers.errors import (
+    LEGACY_ERROR,
+    UnmappedAccountError,
+    classify_error,
+    is_safe_error_code,
+    sanitize_stored_error,
+)
 from core.helpers.file import archive_file, safe_path_component
+from core.models.stats import (
+    LEGACY_FILE,
+    file_label,
+    sanitize_stored_file_label,
+)
 
 # Re-export the worker/dashboard harness fixture from the regression suite.
 ingest = regressions.ingest
@@ -128,7 +141,7 @@ def test_unmapped_account_failure_stores_category_only(ingest, capsys):
     _assert_absent(surfaces)
     stats = json.loads(surfaces["/api/stats"])
     assert stats["last_error"].startswith("unmapped_account")
-    assert stats["last_file"].endswith("1234.ofx")
+    assert re.fullmatch(r"ofx#[0-9a-f]{8}", stats["last_file"])
     assert "error=unmapped_account" in surfaces["stdout"]
 
 
@@ -255,3 +268,170 @@ def test_archive_file_stays_in_base_dir(tmp_path):
     assert os.path.commonpath([str(base), path]) == str(base)
     assert os.path.dirname(path).startswith(str(base / ".._.._x" / "_etc"))
     assert "/" not in os.path.basename(path)
+
+
+ORDINARY_NAME = "Alice Smith checking 2024-03 1234.56.ofx"
+# The account's last 4 digits are shown masked by design, so only the
+# file name's own name parts, date and amount are checked.
+ORDINARY_PARTS = ("Alice", "Smith", "checking", "2024-03", "1234.56")
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+def test_ordinary_file_name_never_reaches_stats(ingest, capsys, mapped):
+    consume, data, sure, client = ingest
+    if mapped:
+        map_account(client)
+    _purchase(consume, ORDINARY_NAME)
+
+    start_worker()
+
+    surfaces = _surfaces(capsys, data, client)
+    surfaces.pop("stdout")
+    _assert_absent(surfaces, SECRETS + ORDINARY_PARTS)
+    stats = json.loads(surfaces["/api/stats"])
+    assert re.fullmatch(r"ofx#[0-9a-f]{8}", stats["last_file"])
+    assert stats["metrics"]["failed"] == (0 if mapped else 1)
+
+
+@pytest.mark.parametrize(
+    "old_file, old_error",
+    [
+        (ORDINARY_NAME, "parse_error: Alice paid 99.99"),
+        ("statement_Alice_99.99.ofx", "unmapped_account: Alice Smith 99.99"),
+        ("ofx#3f9a2c1b Alice", "sure_api_error:500 Alice paid 99.99"),
+        ("Alice.ofx", "unsupported_file: Alice paid 99.99"),
+        ("Alice", "parse_errorAlice 99.99"),
+    ],
+)
+def test_old_stats_records_load_as_legacy(ingest, old_file, old_error):
+    consume, data, sure, client = ingest
+    (data / "stats.json").write_text(
+        json.dumps({"last_file": old_file, "last_error": old_error})
+    )
+
+    response = client.get("/api/stats")
+
+    assert response.status_code == 200
+    stats = response.json()
+    assert stats["last_file"] == "legacy_file"
+    assert stats["last_error"] == "legacy_error"
+    for value in ("Alice", "Smith", "99.99"):
+        assert value not in response.text
+
+
+def test_old_stats_record_is_rewritten_safely(ingest, capsys):
+    consume, data, sure, client = ingest
+    (data / "stats.json").write_text(
+        json.dumps(
+            {"last_file": ORDINARY_NAME, "last_error": "parse_error: Alice paid 99.99"}
+        )
+    )
+    map_account(client)
+    _purchase(consume)
+
+    start_worker()
+
+    surfaces = _surfaces(capsys, data, client)
+    _assert_absent(surfaces, ("Alice", "99.99"))
+    assert json.loads(surfaces["stats.json"])["last_error"] == "-"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "-",
+        "unsupported_file",
+        "unsupported_file: no transactions found",
+        "unmapped_account",
+        "unmapped_account: account ••••0001:••••1234 is not mapped",
+        "unmapped_account: account ••••:••••AB12 is not mapped",
+        "unmapped_account: account ••••1234 is not mapped",
+        "parse_error",
+        "internal_error",
+        "legacy_error",
+        "sure_api_error",
+        "sure_api_error:500",
+        "sure_api_error:404",
+        "sure_api_error:timeout",
+        "sure_api_error:connection",
+    ],
+)
+def test_error_grammar_accepts_safe_codes(code):
+    assert is_safe_error_code(code)
+    assert sanitize_stored_error(code) == code
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "parse_error: Alice paid 99.99",
+        "parse_error:",
+        "parse_error ",
+        " parse_error",
+        "PARSE_ERROR",
+        "internal_error: details",
+        "unsupported_file: Alice paid 99.99",
+        "unsupported_file: no transactions found for Alice",
+        "unmapped_account: Alice Smith 99.99",
+        "unmapped_account: account 000000001234 is not mapped",
+        "unmapped_account: account ••••12345 is not mapped",
+        "unmapped_account: account ••••1234:••••99.9 is not mapped",
+        "unmapped_account: account ••••0001:••••1234 is not mapped Alice",
+        "sure_api_error:5000",
+        "sure_api_error:50",
+        "sure_api_error: 500",
+        "sure_api_error:500 Alice",
+        "sure_api_error:timeout?search=Alice",
+        "sure_api_error:dns",
+        "legacy_error: Alice",
+        "parse_error\nAlice",
+        "parse_error\n",
+        "something else",
+        123,
+    ],
+)
+def test_error_grammar_rejects_free_text(code):
+    assert not is_safe_error_code(code)
+    assert sanitize_stored_error(code) == LEGACY_ERROR
+
+
+def test_classify_error_drops_unsafe_safe_messages():
+    assert classify_error(UnmappedAccountError("Alice 99.99")) == "unmapped_account"
+    ok = UnmappedAccountError("account ••••0001:••••1234 is not mapped")
+    assert classify_error(ok) == (
+        "unmapped_account: account ••••0001:••••1234 is not mapped"
+    )
+
+
+def test_file_label_is_opaque_and_stable_within_run():
+    label = file_label(ORDINARY_NAME)
+    assert re.fullmatch(r"ofx#[0-9a-f]{8}", label)
+    assert file_label(ORDINARY_NAME) == label
+    assert file_label("Bob.ofx") != label
+    assert file_label("Alice 99.99.QFX").startswith("qfx#")
+    assert file_label("Alice 99.99.pdf").startswith("file#")
+    assert file_label("Alice 99.99").startswith("file#")
+    assert file_label(None) == "-"
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, "-"),
+        ("-", "-"),
+        ("ofx#3f9a2c1b", "ofx#3f9a2c1b"),
+        ("file#00000000", "file#00000000"),
+        ("ofx#3F9A2C1B", LEGACY_FILE),
+        ("ofx#3f9a2c1", LEGACY_FILE),
+        ("ofx#3f9a2c1b0", LEGACY_FILE),
+        ("pdf#3f9a2c1b", LEGACY_FILE),
+        ("ofx#3f9a2c1b Alice", LEGACY_FILE),
+        ("ofx#3f9a2c1b\n", LEGACY_FILE),
+        (ORDINARY_NAME, LEGACY_FILE),
+        ("statement_••••1234.ofx", LEGACY_FILE),
+        ("legacy_file", LEGACY_FILE),
+        (42, LEGACY_FILE),
+    ],
+)
+def test_file_label_grammar(value, expected):
+    assert sanitize_stored_file_label(value) == expected

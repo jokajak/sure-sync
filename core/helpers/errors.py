@@ -7,7 +7,11 @@ a fixed category plus explicitly safe context is stored there; full exception
 text goes to ``log_sensitive()`` only.
 """
 
+import re
+
 import requests
+
+from core.helpers.redact import MASK
 
 UNSUPPORTED_FILE = "unsupported_file"
 UNMAPPED_ACCOUNT = "unmapped_account"
@@ -41,18 +45,21 @@ class UnmappedAccountError(SafeError):
 def classify_error(error) -> str:
     """Return a safe ``category[: context]`` string for ``error``.
 
-    Never includes the exception's own message unless it is a ``SafeError``.
+    Never includes the exception's own message unless it is a ``SafeError``
+    whose message matches the closed grammar in ``SAFE_ERROR_RE``; otherwise
+    only the bare category is returned.
     """
     if isinstance(error, SafeError):
-        return (
-            f"{error.category}: {error.safe_message}"
-            if error.safe_message
-            else error.category
-        )
+        if error.safe_message:
+            code = f"{error.category}: {error.safe_message}"
+            if is_safe_error_code(code):
+                return code
+        return error.category
 
     if isinstance(error, requests.HTTPError):
         status = getattr(getattr(error, "response", None), "status_code", None)
-        return f"{SURE_API_ERROR}:{status}" if status else SURE_API_ERROR
+        code = f"{SURE_API_ERROR}:{status}"
+        return code if is_safe_error_code(code) else SURE_API_ERROR
     if isinstance(error, requests.Timeout):
         return f"{SURE_API_ERROR}:timeout"
     if isinstance(error, requests.ConnectionError):
@@ -76,25 +83,44 @@ def classify_error(error) -> str:
     return INTERNAL_ERROR
 
 
-KNOWN_CATEGORIES = (
-    UNSUPPORTED_FILE,
-    UNMAPPED_ACCOUNT,
-    PARSE_ERROR,
-    SURE_API_ERROR,
-    INTERNAL_ERROR,
-)
 LEGACY_ERROR = "legacy_error"
+
+# One masked account identifier as produced by ``mask_account``: the mask,
+# optionally followed by the last 4 alphanumeric characters.
+_MASKED_ID = re.escape(MASK) + r"(?:[A-Za-z0-9]{4})?"
+
+# Closed grammar of every ``last_error`` value that may be stored in or
+# served from ``stats.json``. Bare codes, plus a fixed set of suffixes; no
+# free text is accepted after a known prefix.
+SAFE_ERROR_RE = re.compile(
+    "|".join(
+        (
+            "-",
+            re.escape(UNSUPPORTED_FILE) + r"(?:: no transactions found)?",
+            re.escape(UNMAPPED_ACCOUNT)
+            + rf"(?:: account {_MASKED_ID}(?::{_MASKED_ID})? is not mapped)?",
+            re.escape(PARSE_ERROR),
+            re.escape(SURE_API_ERROR) + r"(?::(?:[0-9]{3}|timeout|connection))?",
+            re.escape(INTERNAL_ERROR),
+            re.escape(LEGACY_ERROR),
+        )
+    )
+)
+
+
+def is_safe_error_code(value) -> bool:
+    """True if ``value`` fully matches the closed ``last_error`` grammar."""
+    return isinstance(value, str) and SAFE_ERROR_RE.fullmatch(value) is not None
 
 
 def sanitize_stored_error(value) -> str:
-    """Sanitise a ``last_error`` value read back from ``stats.json``.
+    """Validate a ``last_error`` value before storing or serving it.
 
-    Older releases stored raw exception text there; anything that does not
-    start with a known category is replaced by ``legacy_error``.
+    Used both when writing and when loading ``stats.json``. Older releases
+    stored raw exception text there, so anything that does not fully match
+    ``SAFE_ERROR_RE`` (including a known category followed by free text)
+    becomes ``legacy_error``. ``None``/empty mean "no error" (``-``).
     """
-    if value is None or value == "-" or value == "":
+    if value is None or value == "":
         return "-"
-    text = str(value)
-    if text.startswith(KNOWN_CATEGORIES):
-        return text
-    return LEGACY_ERROR
+    return value if is_safe_error_code(value) else LEGACY_ERROR

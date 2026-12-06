@@ -112,10 +112,19 @@ error **category** for the last failure, never exception text:
 | `parse_error` | The statement could not be parsed |
 | `sure_api_error:<HTTP status>` (or `:timeout`, `:connection`) | The Sure API rejected or failed a request |
 | `internal_error` | Anything else; see the worker log (with `LOG_SENSITIVE=true` for details) |
-| `legacy_error` | Free-text error written by an older release, hidden |
+| `legacy_error` | Any other value (e.g. free text written by an older release), hidden |
 
-The last file name is stored redacted (long digit runs masked), because bank
-download names often contain account numbers.
+`last_error` must fully match this closed grammar, both when it is written and
+when `stats.json` is loaded; a known category followed by free text (e.g.
+`parse_error: <payee> paid <amount>`) is shown as `legacy_error`.
+
+The file name itself is never stored, because bank download names often
+contain people's names, dates, amounts and account numbers. `last_file` is a
+label of the form `<format>#<id>` (e.g. `ofx#3f9a2c1b`): the format is one of
+`ofx`, `qfx`, `qbo`, `csv` or `file`, and the ID is the first 8 hex digits of
+an HMAC-SHA256 of the name under a random key generated at worker start, so
+it is stable within a run but cannot be reversed. Any other value loaded from
+an older `stats.json` is shown as `legacy_file`.
 
 ## Archive paths
 

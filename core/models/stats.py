@@ -1,10 +1,52 @@
+import hashlib
+import hmac
+import os
+import re
+import secrets
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import List
 
 from core.helpers.errors import classify_error, sanitize_stored_error
 from core.helpers.file import read_json, write_json
-from core.helpers.redact import redact_text
+
+# ``last_file`` is served by the dashboard, and statement file names often
+# contain names, amounts and account numbers. Only a label made of a known
+# format and an opaque ID is stored: ``<format>#<8 hex>``, e.g. ``ofx#3f9a2c1b``.
+# The ID is an HMAC of the file name under a random per-process key, so it is
+# stable within one worker run (repeated files get the same label) but cannot
+# be reversed or brute-forced from short names, and is unlinkable across runs.
+FILE_FORMATS = ("ofx", "qfx", "qbo", "csv")
+UNKNOWN_FORMAT = "file"
+LEGACY_FILE = "legacy_file"
+_FILE_LABEL_RE = re.compile(
+    r"(?:%s)#[0-9a-f]{8}" % "|".join(FILE_FORMATS + (UNKNOWN_FORMAT,))
+)
+_LABEL_KEY = secrets.token_bytes(32)
+
+
+def file_label(file_name) -> str:
+    """Return the safe ``<format>#<id>`` label for ``file_name``."""
+    if file_name is None or file_name == "" or file_name == "-":
+        return "-"
+    name = str(file_name)
+    ext = os.path.splitext(name)[1].lower().lstrip(".")
+    fmt = ext if ext in FILE_FORMATS else UNKNOWN_FORMAT
+    digest = hmac.new(_LABEL_KEY, name.encode("utf-8", "replace"), hashlib.sha256)
+    return f"{fmt}#{digest.hexdigest()[:8]}"
+
+
+def sanitize_stored_file_label(value) -> str:
+    """Validate a ``last_file`` value before storing or serving it.
+
+    Anything that is not ``-`` or a strict ``<format>#<8 hex>`` label (e.g. a
+    raw file name written by an older release) becomes ``legacy_file``.
+    """
+    if value is None or value == "" or value == "-":
+        return "-"
+    if isinstance(value, str) and _FILE_LABEL_RE.fullmatch(value):
+        return value
+    return LEGACY_FILE
 
 
 @dataclass
@@ -85,18 +127,16 @@ class AppStats:
         return cls(
             metrics=metric_obj,
             accounts=accounts,
-            last_file=redact_text(stats_data.get("last_file", "-")),
-            # Older versions stored raw exception text: keep only known
-            # categories (still redacted), never free text.
-            last_error=redact_text(
-                sanitize_stored_error(stats_data.get("last_error", "-"))
-            ),
+            # Older versions stored raw file names and exception text: keep
+            # only values matching the strict label / error-code grammars.
+            last_file=sanitize_stored_file_label(stats_data.get("last_file", "-")),
+            last_error=sanitize_stored_error(stats_data.get("last_error", "-")),
         )
 
     def on_success(self, file_name: str, file_path: str):
         self.metrics.processed += 1
         self.metrics.success += 1
-        self.last_file = redact_text(file_name)
+        self.last_file = file_label(file_name)
         self.last_error = "-"
         self.save(file_path)
 
@@ -112,10 +152,14 @@ class AppStats:
         """
         self.metrics.processed += 1
         self.metrics.failed += 1
-        self.last_file = redact_text(file_name)
+        self.last_file = file_label(file_name)
         category = error if isinstance(error, str) else classify_error(error)
-        self.last_error = redact_text(category)
+        self.last_error = sanitize_stored_error(category)
         self.save(file_path)
 
     def save(self, file_path: str):
-        write_json(file_path, asdict(self))
+        data = asdict(self)
+        # Validate again at the write boundary, whoever set these fields.
+        data["last_file"] = sanitize_stored_file_label(self.last_file)
+        data["last_error"] = sanitize_stored_error(self.last_error)
+        write_json(file_path, data)
