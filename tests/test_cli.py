@@ -49,12 +49,18 @@ def fake_sure(monkeypatch):
 def _map(*extra, account_id="123456789", sure_id="sure-111"):
     return main(
         [
-            "accounts", "map",
-            "--bank-id", "021000021",
-            "--account-id", account_id,
-            "--sure-account-id", sure_id,
-            "--bank-name", "Test Bank",
-            "--account-name", "Checking",
+            "accounts",
+            "map",
+            "--bank-id",
+            "021000021",
+            "--account-id",
+            account_id,
+            "--sure-account-id",
+            sure_id,
+            "--bank-name",
+            "Test Bank",
+            "--account-name",
+            "Checking",
             *extra,
         ]
     )
@@ -223,7 +229,10 @@ def test_invalid_database_url_is_not_echoed(capsys, monkeypatch):
             "postgresql+psycopg://u:s3cret@db.example.test:5433/sure?sslmode=require",
             "postgresql+psycopg://db.example.test:5433/sure",
         ),
-        ("postgresql+psycopg://u:s3cret@db.example.test/sure", "postgresql+psycopg://db.example.test/sure"),
+        (
+            "postgresql+psycopg://u:s3cret@db.example.test/sure",
+            "postgresql+psycopg://db.example.test/sure",
+        ),
     ],
 )
 def test_describe_database_hides_credentials(raw, expected):
@@ -255,7 +264,9 @@ def test_request_errors_are_redacted(capsys, monkeypatch):
         response = requests.Response()
         response.status_code = 401
         response.url = leaky
-        raise requests.HTTPError(f"401 Client Error: Unauthorized for url: {leaky}", response=response)
+        raise requests.HTTPError(
+            f"401 Client Error: Unauthorized for url: {leaky}", response=response
+        )
 
     monkeypatch.setattr(ApiClient, "get_accounts", http_error)
     assert main(["accounts", "sure"]) == 1
@@ -324,17 +335,25 @@ def test_env_file_missing(tmp_path, capsys):
 # Data-dir defaults
 # --------------------------------------------------------------------------- #
 def test_default_data_dir_linux(tmp_path):
-    assert paths.default_data_dir("linux", {}, tmp_path) == tmp_path / ".local/share/sure-sync"
+    assert (
+        paths.default_data_dir("linux", {}, tmp_path)
+        == tmp_path / ".local/share/sure-sync"
+    )
 
 
 def test_default_data_dir_linux_xdg(tmp_path):
     env = {"XDG_DATA_HOME": str(tmp_path / "xdg")}
-    assert paths.default_data_dir("linux", env, tmp_path) == tmp_path / "xdg" / "sure-sync"
+    assert (
+        paths.default_data_dir("linux", env, tmp_path) == tmp_path / "xdg" / "sure-sync"
+    )
 
 
 def test_default_data_dir_linux_ignores_relative_xdg(tmp_path):
     env = {"XDG_DATA_HOME": "relative/dir"}
-    assert paths.default_data_dir("linux", env, tmp_path) == tmp_path / ".local/share/sure-sync"
+    assert (
+        paths.default_data_dir("linux", env, tmp_path)
+        == tmp_path / ".local/share/sure-sync"
+    )
 
 
 def test_default_data_dir_macos(tmp_path):
@@ -348,7 +367,10 @@ def test_default_data_dir_macos(tmp_path):
 def test_default_data_dir_uses_sys_platform(monkeypatch, tmp_path):
     monkeypatch.setattr(paths.sys, "platform", "darwin")
     monkeypatch.setattr(paths.Path, "home", classmethod(lambda cls: tmp_path))
-    assert paths.default_data_dir(env={}) == tmp_path / "Library/Application Support/sure-sync"
+    assert (
+        paths.default_data_dir(env={})
+        == tmp_path / "Library/Application Support/sure-sync"
+    )
 
 
 def test_ensure_data_path_env_sets_default(monkeypatch, tmp_path):

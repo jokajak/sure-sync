@@ -71,11 +71,21 @@ def build_parser() -> argparse.ArgumentParser:
     acc_list.set_defaults(func=cmd_accounts_list)
 
     acc_map = acc_sub.add_parser("map", help="create or update an account mapping")
-    acc_map.add_argument("--bank-id", required=True, help="bank/routing id from the OFX file (BANKID)")
-    acc_map.add_argument("--account-id", required=True, help="bank account number from the OFX file (ACCTID)")
-    acc_map.add_argument("--sure-account-id", required=True, help="target Sure account id")
+    acc_map.add_argument(
+        "--bank-id", required=True, help="bank/routing id from the OFX file (BANKID)"
+    )
+    acc_map.add_argument(
+        "--account-id",
+        required=True,
+        help="bank account number from the OFX file (ACCTID)",
+    )
+    acc_map.add_argument(
+        "--sure-account-id", required=True, help="target Sure account id"
+    )
     acc_map.add_argument("--bank-name", required=True, help="display name of the bank")
-    acc_map.add_argument("--account-name", required=True, help="display name of the account")
+    acc_map.add_argument(
+        "--account-name", required=True, help="display name of the account"
+    )
     acc_map.add_argument("--notes", help="optional free-form notes")
     acc_map.add_argument(
         "--no-verify",
@@ -94,14 +104,23 @@ def build_parser() -> argparse.ArgumentParser:
     status.set_defaults(func=cmd_status)
 
     # not yet implemented ----------------------------------------------------
-    imp = sub.add_parser("import", help=f"import OFX files (not implemented yet; {NOT_IMPLEMENTED['import']})")
+    imp = sub.add_parser(
+        "import",
+        help=f"import OFX files (not implemented yet; {NOT_IMPLEMENTED['import']})",
+    )
     imp.add_argument("files", nargs="+", metavar="FILE", help="OFX/QFX files to import")
     imp.set_defaults(func=cmd_not_implemented)
 
-    sync = sub.add_parser("sync", help=f"sync pending transactions to Sure (not implemented yet; {NOT_IMPLEMENTED['sync']})")
+    sync = sub.add_parser(
+        "sync",
+        help=f"sync pending transactions to Sure (not implemented yet; {NOT_IMPLEMENTED['sync']})",
+    )
     sync.set_defaults(func=cmd_not_implemented)
 
-    review = sub.add_parser("review", help=f"review imported transactions (not implemented yet; {NOT_IMPLEMENTED['review']})")
+    review = sub.add_parser(
+        "review",
+        help=f"review imported transactions (not implemented yet; {NOT_IMPLEMENTED['review']})",
+    )
     review.set_defaults(func=cmd_not_implemented)
 
     return parser
@@ -206,7 +225,11 @@ def _print_table(rows: list[dict], columns: list[tuple[str, str]]) -> None:
     }
     print("  ".join(title.ljust(widths[key]) for key, title in columns).rstrip())
     for r in rows:
-        print("  ".join(str(r.get(key) or "").ljust(widths[key]) for key, _ in columns).rstrip())
+        print(
+            "  ".join(
+                str(r.get(key) or "").ljust(widths[key]) for key, _ in columns
+            ).rstrip()
+        )
 
 
 # --------------------------------------------------------------------------- #
