@@ -9,6 +9,7 @@ from core.helpers.labels import (  # noqa: F401 - re-exported
     file_label,
     sanitize_stored_file_label,
 )
+from core.helpers.logger import log
 
 
 @dataclass
@@ -124,4 +125,14 @@ class AppStats:
         # Validate again at the write boundary, whoever set these fields.
         data["last_file"] = sanitize_stored_file_label(self.last_file)
         data["last_error"] = sanitize_stored_error(self.last_error)
-        write_json(file_path, data)
+        try:
+            write_json(file_path, data)
+        except Exception as error:
+            # Stats are best-effort. save() often runs inside the worker's
+            # failure handler, so re-raising would chain the original
+            # (possibly sensitive) exception into a traceback and stop the
+            # watcher. Log a fixed event without the path; write_json already
+            # sent the details to log_sensitive().
+            log(f"stats.write_failed error={type(error).__name__}")
+            return False
+        return True

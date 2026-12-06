@@ -562,3 +562,67 @@ def test_archive_failure_logs_only_label_and_code(
     assert stats["last_error"] == code
     surfaces = {"stdout": captured.out, "stderr": captured.err, "stats": stats_json}
     _assert_absent(surfaces, ORDINARY_PARTS + (PAYEE, AMOUNT, str(tmp_path), "denied"))
+
+
+def test_stats_write_failure_during_parse_failure_is_contained(
+    tmp_path, monkeypatch, capfd
+):
+    """A failing stats.json write inside the failure handler must not escape.
+
+    No traceback (which would chain the sensitive parse error), no path, and
+    the input is still archived to the failed directory.
+    """
+    from importlib import import_module
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from core.helpers import file
+    from core.models.stats import AppStats
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "worker"))
+    processor_module = import_module("processors.ofx_processor")
+    monkeypatch.setattr(processor_module, "DATA_PATH", str(tmp_path))
+    monkeypatch.setattr(processor_module, "FAILED_DIR", str(tmp_path / "failed"))
+    monkeypatch.setattr(processor_module, "PROCESSED_DIR", str(tmp_path / "done"))
+
+    source = tmp_path / ORDINARY_NAME
+    source.write_text("synthetic")
+    parser = Mock()
+    parser.parse.side_effect = ValueError(f"bad amount {AMOUNT} for {PAYEE}")
+    processor = processor_module.OFXProcessor(parser, Mock(), {}, AppStats())
+
+    real_open = file.os.open
+
+    def failing_open(path, *args, **kwargs):
+        if str(path).endswith("stats.json"):
+            raise PermissionError(f"denied: {path}")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(file.os, "open", failing_open)
+    capfd.readouterr()
+
+    processor.process(source)  # must not raise
+
+    captured = capfd.readouterr()
+    assert "stats.write_failed error=PermissionError" in captured.out
+    assert "Traceback" not in captured.out + captured.err
+    assert not source.exists()
+    archived = list((tmp_path / "failed").rglob("*"))
+    assert any(path.is_file() for path in archived)
+    assert not (tmp_path / "stats.json").exists()
+    surfaces = {"stdout": captured.out, "stderr": captured.err}
+    _assert_absent(
+        surfaces,
+        ORDINARY_PARTS + (PAYEE, AMOUNT, str(tmp_path), "denied", "stats.json"),
+    )
+
+
+def test_stats_save_reports_failure_without_raising(tmp_path, capfd):
+    from core.models.stats import AppStats
+
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("")
+    assert AppStats().save(str(blocker / "stats.json")) is False
+    captured = capfd.readouterr()
+    assert "stats.write_failed error=" in captured.out
+    assert str(tmp_path) not in captured.out + captured.err
