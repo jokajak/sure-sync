@@ -20,6 +20,10 @@ class DeliveryResult:
     remote_id: str | None = None
     # Number of POSTs sent (0 when delivery was refused before sending).
     attempts: int = 0
+    # Parsed Retry-After of a final 429 (seconds; inf if too large to
+    # represent), None if absent or malformed. It may guide when a read-only
+    # reconciliation check runs; it never schedules another POST.
+    retry_after_seconds: float | None = None
 
     @property
     def delivered(self) -> bool:

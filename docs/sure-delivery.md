@@ -113,8 +113,8 @@ return `invalid_transaction`.
 
 ## Retry rules
 
-`deliver_with_retry(transaction, external_id, attempts=3, backoff=1.0,
-max_retry_after=60)` returns a `DeliveryResult` whose `state` is one of:
+`deliver_with_retry(transaction, external_id, attempts=3, backoff=1.0)`
+returns a `DeliveryResult` whose `state` is one of:
 
 - `created`
 - `existing`
@@ -127,31 +127,45 @@ max_retry_after=60)` returns a `DeliveryResult` whose `state` is one of:
 `is_safe_delivery_state` validates the state.
 
 It runs only after the probe has confirmed support. It retries only an attempt
-that provably never reached Sure's controller, and always resends exactly the
-same `external_id`. The retried cases are:
-
-- **Connect failures:** `requests.ConnectTimeout`, or a `ConnectionError`
-  whose cause is urllib3's `NewConnectionError`, such as a refused connection
-  or a DNS failure. A proxy error counts as ambiguous instead.
-- **429:** Sure's rate limiting answers before the controller.
-
-The delay doubles from `backoff`, or `backoff` can be a callable. A 429
-`Retry-After` is honoured if it is either an ASCII integer number of seconds
-(`[0-9]+` after trimming) or a valid HTTP date; a past date means no extra
-wait. A malformed value (signs, decimals, non-ASCII digits, garbage, empty) is
-ignored, and the normal backoff applies. Parsing never raises. A wait longer
-than `max_retry_after`, huge integers included, ends the delivery instead of
-sleeping. If the connect failures or 429s use up `attempts`, the result is
-`failed:sure_api_error:connection` or `failed:sure_api_error:429`.
+that provably never reached the server, and always resends exactly the same
+`external_id`. The only retried case is a **connect failure**:
+`requests.ConnectTimeout`, or a `ConnectionError` whose cause is urllib3's
+`NewConnectionError`, such as a refused connection or a DNS failure. A proxy
+error counts as ambiguous instead. The delay doubles from `backoff`, or
+`backoff` can be a callable. If connect failures use up `attempts`, the
+result is `failed:sure_api_error:connection`.
 
 These outcomes are **terminal ambiguous**. Delivery stops with `ambiguous` and
 nothing more is posted:
 
 - a read timeout;
 - a connection lost after connecting;
+- a **429**;
 - any 5xx, including 503;
 - a 2xx other than 200 or 201;
 - a 200 or 201 without a readable body or `id`.
+
+A 429 on the POST is not treated as proof that the write was rejected before
+it ran. RFC 6585 §4 defines a rate-limit response, not where or when the
+request was rejected. The Sure origin is configurable, so an intermediary may
+have forwarded the write before answering, and the field probe cannot verify
+that. No supported, documented way exists to prove a pre-write rejection for
+a given deployment, so the conservative default applies.
+
+The 429's `Retry-After` is parsed and returned as
+`DeliveryResult.retry_after_seconds` (also on `CreationResult`). It guides
+only when a later **read-only** reconciliation check runs, never another
+POST. Two forms are accepted:
+
+- an ASCII integer number of seconds (`[0-9]+` after trimming);
+- a valid HTTP date, where a past date gives 0.
+
+Anything malformed (a sign, decimals, non-ASCII digits, garbage, an empty
+value) gives `None`. A value too long to convert gives `inf`, which callers
+should cap. Parsing never raises.
+
+A 429 on the probe GET is read-only. It gives an uncached False, and a later
+call probes again.
 
 These outcomes are **terminal failures** and are not retried:
 

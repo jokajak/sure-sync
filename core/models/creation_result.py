@@ -41,6 +41,9 @@ class CreationResult:
     code: str | None = None
     # Field names (fixed words) that differed, for REVIEW.
     mismatched_fields: tuple[str, ...] = ()
+    # Parsed Retry-After of a 429 (seconds; inf if too large to represent),
+    # None if absent or malformed. Only for a later read-only check.
+    retry_after_seconds: float | None = None
 
     @property
     def needs_review(self) -> bool:

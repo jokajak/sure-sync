@@ -516,6 +516,8 @@ def test_create_idempotent_does_not_retry_and_reports_ambiguous(client, sure):
         ("status", 502, {}),
         ("status", 503, {"Retry-After": "1"}),
         ("status", 202, {}),
+        ("status", 429, {}),
+        ("status", 429, {"Retry-After": "7"}),
         "unreadable",
     ],
     ids=str,
@@ -530,15 +532,88 @@ def test_ambiguous_outcome_ends_delivery_after_one_post(client, sure, fake_time,
     assert fake_time.sleeps == []
 
 
-def test_ambiguity_after_a_retried_attempt_is_still_ambiguous(client, sure, fake_time):
-    sure.faults = ["connect_timeout", ("status", 429, {}), "read_timeout"]
+def test_post_429_is_ambiguous_and_never_reposted(client, sure, fake_time):
+    # Conservative default: nothing proves a 429 came from before the write
+    # (an intermediary may have forwarded it), so it is not retried.
+    sure.faults = [("status", 429, {})]
     result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=5)
     assert result.state == "ambiguous"
-    assert result.attempts == 3
-    assert len(sure.posts) == 3
+    assert result.attempts == 1
+    assert result.retry_after_seconds is None
+    assert len(sure.posts) == 1
+    assert fake_time.sleeps == []
+
+    sure.faults = [("status", 429, {})]
+    single = client.create_idempotent(txn(), EXTERNAL_ID + "-x")
+    assert single.status == AMBIGUOUS
+    assert single.code == "sure_api_error:429"
 
 
-@pytest.mark.parametrize("later", [401, 403, 404, 422, 429])
+def test_post_429_exposes_retry_after_seconds(client, sure, fake_time):
+    sure.faults = [("status", 429, {"Retry-After": "7"})]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=5)
+    assert result.state == "ambiguous"
+    assert result.retry_after_seconds == 7
+    assert len(sure.posts) == 1
+    assert fake_time.sleeps == []
+
+
+def test_post_429_exposes_retry_after_http_date(client, sure, fake_time):
+    when = datetime.fromtimestamp(fake_time.now + 12, UTC)
+    sure.faults = [("status", 429, {"Retry-After": format_datetime(when, True)})]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID)
+    assert result.state == "ambiguous"
+    assert result.retry_after_seconds == 12
+    assert len(sure.posts) == 1
+
+
+def test_post_429_past_http_date_is_zero(client, sure, fake_time):
+    when = datetime.fromtimestamp(fake_time.now - 3600, UTC)
+    sure.faults = [("status", 429, {"Retry-After": format_datetime(when, True)})]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID)
+    assert result.state == "ambiguous"
+    assert result.retry_after_seconds == 0
+
+
+def test_post_429_huge_retry_after_is_infinite(client, sure):
+    sure.faults = [("status", 429, {"Retry-After": "9" * 5000})]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID)
+    assert result.state == "ambiguous"
+    assert result.retry_after_seconds == float("inf")
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["-5", "1.5", "\u0663", "soon-ish", "", "   ", "+3", "1e3", "Fri, 99 Foo 2026"],
+    ids=repr,
+)
+def test_post_429_malformed_retry_after_is_none(client, sure, fake_time, header):
+    sure.faults = [("status", 429, {"Retry-After": header})]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID)
+    assert result.state == "ambiguous"
+    assert result.retry_after_seconds is None
+    assert len(sure.posts) == 1
+
+
+def test_429_after_a_connect_retry_is_ambiguous(client, sure, fake_time):
+    sure.faults = ["connect_timeout", ("status", 429, {"Retry-After": "3"})]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=5, backoff=1)
+    assert result.state == "ambiguous"
+    assert result.attempts == 2
+    assert result.retry_after_seconds == 3
+    assert len(sure.posts) == 2
+    assert fake_time.sleeps == [1]
+
+
+def test_ambiguity_after_a_retried_attempt_is_still_ambiguous(client, sure, fake_time):
+    sure.faults = ["connect_timeout", "read_timeout"]
+    result = client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=5)
+    assert result.state == "ambiguous"
+    assert result.attempts == 2
+    assert len(sure.posts) == 2
+
+
+@pytest.mark.parametrize("later", [401, 403, 404, 422])
 def test_ambiguity_is_sticky_through_later_failures(later):
     ambiguous = CreationResult(False, False, status=AMBIGUOUS, code="sure_api_error")
     failed = CreationResult(False, False, status=FAILED, code=f"sure_api_error:{later}")
@@ -557,7 +632,7 @@ def test_ambiguity_followed_by_401_sends_nothing_more(client, sure):
     assert len(sure.posts) == 1
 
 
-# -- retries that are safe: the request never reached the controller ------------
+# -- retries that are safe: the request never reached the server -----------------
 
 
 @pytest.mark.parametrize("fault", ["connect_timeout", "refused"])
@@ -588,54 +663,8 @@ def test_validation_error_is_not_retried(client, sure, fake_time):
     assert fake_time.sleeps == []
 
 
-def test_429_honours_retry_after_seconds(client, sure, fake_time):
-    sure.faults = [("status", 429, {"Retry-After": "7"})]
-    result = client.deliver_with_retry(txn(), EXTERNAL_ID, backoff=1)
-    assert result.state == "created"
-    assert fake_time.sleeps == [7]
-    assert len(sure.keyed_entries()) == 1
-
-
-def test_429_honours_retry_after_http_date(client, sure, fake_time):
-    when = datetime.fromtimestamp(fake_time.now + 12, UTC)
-    sure.faults = [("status", 429, {"Retry-After": format_datetime(when, True)})]
-    result = client.deliver_with_retry(txn(), EXTERNAL_ID, backoff=1)
-    assert result.state == "created"
-    assert fake_time.sleeps == [12]
-
-
-@pytest.mark.parametrize("header", ["3600", "9" * 5000])
-def test_429_retry_after_beyond_cap_stops(client, sure, fake_time, header):
-    sure.faults = [("status", 429, {"Retry-After": header})]
-    result = client.deliver_with_retry(txn(), EXTERNAL_ID, max_retry_after=60)
-    assert result.state == "failed:sure_api_error:429"
-    assert result.attempts == 1
-    assert fake_time.sleeps == []
-    assert sure.keyed_entries() == []
-
-
 @pytest.mark.parametrize(
-    "header",
-    ["-5", "1.5", "٣", "soon-ish", "", "   ", "+3", "1e3", "Fri, 99 Foo 2026"],
-    ids=repr,
-)
-def test_malformed_retry_after_falls_back_to_backoff(client, sure, fake_time, header):
-    sure.faults = [("status", 429, {"Retry-After": header})]
-    result = client.deliver_with_retry(txn(), EXTERNAL_ID, backoff=2)
-    assert result.state == "created"
-    assert fake_time.sleeps == [2]
-
-
-def test_past_http_date_retry_after_uses_backoff(client, sure, fake_time):
-    when = datetime.fromtimestamp(fake_time.now - 3600, UTC)
-    sure.faults = [("status", 429, {"Retry-After": format_datetime(when, True)})]
-    result = client.deliver_with_retry(txn(), EXTERNAL_ID, backoff=2)
-    assert result.state == "created"
-    assert fake_time.sleeps == [2]
-
-
-@pytest.mark.parametrize(
-    "value", ["-5", "1.5", "٣", "junk", "", "9" * 100_000, None, 7]
+    "value", ["-5", "1.5", "\u0663", "junk", "", "9" * 100_000, None, 7]
 )
 def test_parse_retry_after_never_raises(value):
     parsed = _parse_retry_after(value, 0.0)
@@ -643,7 +672,7 @@ def test_parse_retry_after_never_raises(value):
 
 
 def test_callable_backoff(client, sure, fake_time):
-    sure.faults = [("status", 429, {}), "connect_timeout"]
+    sure.faults = ["refused", "connect_timeout"]
     result = client.deliver_with_retry(
         txn(), EXTERNAL_ID, attempts=3, backoff=lambda attempt: 0.5 * attempt
     )
@@ -760,8 +789,10 @@ SENSITIVE = (PAYEE, "Unique Payee", AMOUNT, ACCOUNT, EXTERNAL_ID, "sure.invalid"
 
 
 def _run_every_path(client, sure):
-    sure.faults = ["connect_timeout", ("status", 429, {"Retry-After": "1"})]
+    sure.faults = ["connect_timeout", "refused"]
     client.deliver_with_retry(txn(), EXTERNAL_ID, attempts=4)
+    sure.faults = [("status", 429, {"Retry-After": "1"})]
+    client.deliver_with_retry(txn(), EXTERNAL_ID + "-7")
     client.deliver_with_retry(txn(), EXTERNAL_ID)
     client.deliver_with_retry(txn(category_id="unknown"), EXTERNAL_ID + "-2")
     sure.faults = ["read_timeout"]
@@ -778,7 +809,7 @@ def test_no_sensitive_values_on_stdout_or_stderr(client, sure, capfd):
     _run_every_path(client, sure)
     out, err = capfd.readouterr()
     assert "txn.deliver retry attempt=2 reason=connect" in out
-    assert "txn.deliver retry attempt=3 reason=rate_limited" in out
+    assert "txn.deliver retry attempt=3 reason=connect" in out
     assert "txn.deliver created attempt=3" in out
     assert "txn.deliver existing attempt=1" in out
     assert "txn.deliver failed code=sure_api_error:422" in out
