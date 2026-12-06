@@ -74,6 +74,21 @@ repository owner in a separate, reviewed change to `renovate.json`. Even then,
 database behaviour) and Python base-image minor/major bumps should stay manual.
 They already get their own PRs instead of joining a group.
 
+**Release cooldown.** `minimumReleaseAge` is `3 days` for every update.
+Renovate does not propose a version until it has been published for three days,
+so a release that is yanked or found to be compromised shortly after
+publication never reaches a PR. `internalChecksFilter: strict` keeps such
+updates out of branches entirely (they wait on the Dependency Dashboard).
+Where a datasource gives no release timestamp (Docker tags and digests, some
+CDN packages), `minimumReleaseAgeBehaviour: timestamp-optional` lets the update
+through without the cooldown instead of blocking it forever, so base-image
+security refreshes are not held back. Those still arrive only as PRs for review.
+
+Limitation: Renovate does not apply `minimumReleaseAge` to the weekly lock file
+maintenance PR, which re-resolves transitive dependencies to their latest
+versions. Check the release dates of transitive changes in that PR, or close it
+and wait a week, if any were published in the last three days.
+
 The Dependency Dashboard issue lists pending, rate-limited and failed updates.
 Triage it weekly:
 
