@@ -17,6 +17,9 @@
   "prHourlyLimit": 2,
   "semanticCommits": "enabled",
   "automerge": false,
+  "minimumReleaseAge": "3 days",
+  "minimumReleaseAgeBehaviour": "timestamp-optional",
+  "internalChecksFilter": "strict",
   "pip-compile": {
     "managerFilePatterns": [
       "/(^|/)requirements(-[a-z0-9]+)?\\.lock$/"

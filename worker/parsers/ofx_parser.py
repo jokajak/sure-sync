@@ -2,8 +2,12 @@ import re
 from codecs import BOM_UTF8, lookup
 from io import BytesIO
 
-from ofxparse import OfxParser as OfxLibParser
 from ofxparse import OfxParserException
+from parsers.ofx_source import (
+    OfxStatementReader,
+    flag_duplicate_references,
+    source_metadata,
+)
 
 _XML_WHITESPACE = b" \t\r\n"
 _XML_START = re.compile(rb"(?:<\?xml\s|<\?ofx\s|<ofx(?:\s|>))", re.IGNORECASE)
@@ -38,7 +42,7 @@ def _xml_encoding(prefix):
 
 
 class OfxParser:
-    def parse(self, file_path):
+    def parse(self, file_path, *, allow_missing_fitid_for_inspection=False):
         # Keep ofxparse responsible for SGML and XML statement parsing. Its
         # input adapter needs a legacy header to avoid ASCII for headerless
         # files, so use a synthetic one for the normalised XML stream only.
@@ -46,7 +50,7 @@ class OfxParser:
             encoding = _xml_encoding(source.read(16 * 1024))
             source.seek(0)
             if encoding is None:
-                ofx = OfxLibParser.parse(source)
+                ofx = OfxStatementReader.parse(source)
             else:
                 payload = _xml_payload(source.read())
                 if encoding != "utf-8":
@@ -55,11 +59,20 @@ class OfxParser:
                     stream.write(b"ENCODING:UTF-8\n\n")
                     stream.write(payload)
                     stream.seek(0)
-                    ofx = OfxLibParser.parse(stream)
+                    ofx = OfxStatementReader.parse(stream)
 
         data = []
-        for account in ofx.accounts:
-            for transaction in account.statement.transactions:
+        for statement_number, account in enumerate(ofx.accounts, start=1):
+            for row_number, transaction in enumerate(
+                account.statement.transactions, start=1
+            ):
+                # Do not let inspection of previously rejected rows make
+                # them eligible for the legacy worker's automatic delivery.
+                if (
+                    not allow_missing_fitid_for_inspection
+                    and not (transaction.id or "").strip()
+                ):
+                    raise OfxParserException("Missing or empty FITID")
                 data.append(
                     {
                         "bank_id": account.routing_number,
@@ -71,6 +84,14 @@ class OfxParser:
                         "description": transaction.memo,
                         "payee": getattr(transaction, "payee", None),
                         "currency": account.statement.currency,
+                        "source": source_metadata(
+                            account,
+                            transaction,
+                            statement_number,
+                            row_number,
+                            ofx.signon,
+                        ),
                     }
                 )
+        flag_duplicate_references(data)
         return data

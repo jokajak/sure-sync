@@ -1,6 +1,11 @@
+import base64
+import binascii
+import json
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Literal
 
+from sqlalchemy import String, and_, case, cast, func, or_
 from sqlmodel import Session, delete, select
 
 from core.db import get_engine
@@ -38,20 +43,123 @@ def truncate_transactions():
         session.commit()
 
 
-def get_all_transactions(
-    start_date: Optional[str] = None, end_date: Optional[str] = None
-):
-    with Session(get_engine()) as session:
-        statement = select(TransactionDb)
-        if start_date:
-            statement = statement.where(TransactionDb.created_at > parse_dt(start_date))
-        if end_date:
-            statement = statement.where(TransactionDb.created_at <= parse_dt(end_date))
+LogStatus = Literal["all", "success", "failed", "duplicate"]
+LogOrder = Literal["oldest", "newest"]
+LOG_PAGE_SIZE = 50
+LOG_MAX_PAGE_SIZE = 200
+LOG_MAX_CURSOR_LENGTH = 512
 
-        statement = statement.order_by(TransactionDb.created_at.asc())
 
-        results = session.exec(statement)
-        return results.all()
+@dataclass(frozen=True)
+class TransactionLogPage:
+    rows: list[TransactionDb]
+    next_cursor: str | None
+
+
+def _decode_cursor(cursor: str, scope: list) -> tuple[datetime, int]:
+    try:
+        raw = base64.b64decode(cursor, altchars=b"-_", validate=True)
+        timestamp, row_id, cursor_scope = json.loads(raw)
+        if (
+            not isinstance(timestamp, str)
+            or type(row_id) is not int
+            or not 0 < row_id <= 2**63 - 1
+            or cursor_scope != scope
+        ):
+            raise ValueError
+        return parse_dt(timestamp), row_id
+    except (ValueError, TypeError, binascii.Error, OverflowError, RecursionError):
+        raise ValueError("Invalid transaction log cursor for these filters.") from None
+
+
+def get_transaction_page(
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    status: LogStatus = "all",
+    order: LogOrder = "oldest",
+    limit: int = LOG_PAGE_SIZE,
+    cursor: str | None = None,
+) -> TransactionLogPage:
+    if type(limit) is not int or not 1 <= limit <= LOG_MAX_PAGE_SIZE:
+        raise ValueError("Invalid transaction log page size.")
+    if status not in {"all", "success", "failed", "duplicate"}:
+        raise ValueError("Invalid transaction log status.")
+    if order not in {"oldest", "newest"}:
+        raise ValueError("Invalid transaction log order.")
+    try:
+        start = parse_dt(start_date) if start_date is not None else None
+        end = parse_dt(end_date) if end_date is not None else None
+    except (ValueError, OverflowError):
+        raise ValueError("Invalid transaction log date filter.") from None
+    if start is not None and end is not None and start >= end:
+        raise ValueError("Transaction log start_date must precede end_date.")
+    scope = [
+        start.isoformat() if start is not None else None,
+        end.isoformat() if end is not None else None,
+        status,
+        order,
+    ]
+
+    engine = get_engine()
+    ts, pk = TransactionDb.created_at, TransactionDb.id
+    if engine.dialect.name == "sqlite":
+        # SQLite compares datetime text. Legacy records may omit their
+        # fractional seconds; normalize both old and new rows to six digits.
+        plain = func.replace(cast(ts, String), "T", " ")
+        ts = case(
+            (func.length(plain) == 19, plain + ".000000"),
+            else_=func.substr(plain + "000000", 1, 26),
+        )
+
+    def bound(value: datetime):
+        if engine.dialect.name == "sqlite":
+            return value.isoformat(sep=" ", timespec="microseconds")
+        return value
+
+    statement = select(TransactionDb)
+    if start is not None:
+        statement = statement.where(ts > bound(start))
+    if end is not None:
+        statement = statement.where(ts <= bound(end))
+    if status == "duplicate":
+        statement = statement.where(TransactionDb.is_duplicate.is_(True))
+    elif status != "all":
+        statement = statement.where(
+            TransactionDb.is_duplicate.is_(False),
+            TransactionDb.is_successful.is_(status == "success"),
+        )
+
+    if cursor is not None:
+        if not 1 <= len(cursor) <= LOG_MAX_CURSOR_LENGTH:
+            raise ValueError("Invalid transaction log cursor for these filters.")
+        after_dt, after_id = _decode_cursor(cursor, scope)
+        after_ts = bound(after_dt)
+        if order == "newest":
+            statement = statement.where(
+                or_(ts < after_ts, and_(ts == after_ts, pk < after_id))
+            )
+        else:
+            statement = statement.where(
+                or_(ts > after_ts, and_(ts == after_ts, pk > after_id))
+            )
+    if order == "newest":
+        statement = statement.order_by(ts.desc(), pk.desc())
+    else:
+        statement = statement.order_by(ts.asc(), pk.asc())
+
+    with Session(engine) as session:
+        rows = list(session.exec(statement.limit(limit + 1)).all())
+    if len(rows) <= limit:
+        return TransactionLogPage(rows, None)
+
+    page_rows = rows[:limit]
+    last = page_rows[-1]
+    value = json.dumps(
+        [last.created_at.isoformat(), last.id, scope], separators=(",", ":")
+    )
+    next_cursor = base64.urlsafe_b64encode(value.encode()).decode()
+    return TransactionLogPage(page_rows, next_cursor)
 
 
 def parse_dt(value: str):

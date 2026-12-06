@@ -1,6 +1,8 @@
 from datetime import datetime
+from typing import Annotated
+from urllib.parse import urlencode
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -10,6 +12,13 @@ from core.config import API_KEY, API_URL
 from core.db import init_db
 from core.helpers.file import apply_umask
 from core.services.account_service import get_accounts
+from core.services.transaction_service import (
+    LOG_MAX_CURSOR_LENGTH,
+    LOG_MAX_PAGE_SIZE,
+    LOG_PAGE_SIZE,
+    LogStatus,
+    get_transaction_page,
+)
 from web.auth import BasicAuthMiddleware, log_auth_status
 from web.routes.api import router as api_router
 
@@ -40,17 +49,31 @@ def startup_event():
 
 
 @app.get("/")
-def home(request: Request):
+def home(
+    request: Request,
+    status: LogStatus = "all",
+    limit: Annotated[int, Query(ge=1, le=LOG_MAX_PAGE_SIZE)] = LOG_PAGE_SIZE,
+    cursor: Annotated[str | None, Query(max_length=LOG_MAX_CURSOR_LENGTH)] = None,
+):
+    try:
+        uploads = get_transaction_page(
+            status=status, order="newest", limit=limit, cursor=cursor
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    def upload_url(new_status, new_cursor=None):
+        params = {"status": new_status, "limit": limit}
+        if new_cursor is not None:
+            params["cursor"] = new_cursor
+        return f"/?{urlencode(params)}#transaction-uploads"
+
     sure_accounts = api_client.get_accounts()
     accounts = get_accounts()
     filtered_accounts = [
         a for a in accounts if a.sure_account_id in {sa["id"] for sa in sure_accounts}
     ]
     recent_transactions = {}
-    mapped_accounts = [
-        {"id": a.id, "sure_account_id": a.sure_account_id, "name": a.account_name}
-        for a in accounts
-    ]
     for account in filtered_accounts:
         response = api_client.get_transactions(
             params={"account_id": account.sure_account_id}
@@ -67,11 +90,27 @@ def home(request: Request):
     return templates.TemplateResponse(
         request=request,
         name="index.html",
+        headers={"Cache-Control": "no-store"},
         context={
             "sure_accounts": sure_accounts,
             "filtered_accounts": filtered_accounts,
             "recent_transactions": recent_transactions,
-            "mapped_accounts": mapped_accounts,
+            "account_names": {account.id: account.account_name for account in accounts},
+            "uploads": uploads.rows,
+            "upload_status": status,
+            "upload_filters": [
+                (name, label, upload_url(name))
+                for name, label in (
+                    ("all", "All uploads"),
+                    ("success", "Success"),
+                    ("failed", "Failed"),
+                    ("duplicate", "Duplicate"),
+                )
+            ],
+            "newest_upload_url": upload_url(status),
+            "older_upload_url": (
+                upload_url(status, uploads.next_cursor) if uploads.next_cursor else None
+            ),
         },
     )
 

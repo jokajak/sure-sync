@@ -16,7 +16,7 @@ def worker_entry_points(monkeypatch):
     from handlers import ofx_handler
     from parsers.parser import Parser
 
-    monkeypatch.setattr(ofx_handler.time, "sleep", lambda _: None)
+    monkeypatch.setattr(ofx_handler.intake_readiness, "sleep", lambda _: None)
     return ofx_handler.OFXHandler, Parser()
 
 

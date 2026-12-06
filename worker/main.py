@@ -79,10 +79,7 @@ processor = OFXProcessor(
 )
 
 # Watcher
-handler = OFXHandler(processor.process)
-
-# Process files already waiting
-handler.process_existing_files(CONSUME_PATH)
+handler = OFXHandler(processor.process, inbox=CONSUME_PATH)
 
 observer = Observer()
 
@@ -94,10 +91,13 @@ log(f"Watching directory: {CONSUME_PATH}")
 
 
 try:
+    # Subscribe before scanning so new arrivals are not missed in between.
+    handler.process_existing_files(CONSUME_PATH)
     while True:
         time.sleep(1)
 
 except KeyboardInterrupt:
+    pass
+finally:
     observer.stop()
-
-observer.join()
+    observer.join()

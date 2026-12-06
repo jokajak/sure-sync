@@ -74,6 +74,34 @@ repository owner in a separate, reviewed change to `renovate.json`. Even then,
 database behaviour) and Python base-image minor/major bumps should stay manual.
 They already get their own PRs instead of joining a group.
 
+**Release cooldown.** `minimumReleaseAge` is `3 days`. It covers every version
+Renovate itself proposes from a datasource that publishes release timestamps
+(PyPI direct dependencies, GitHub Actions, GitHub releases): Renovate does not
+propose such a version until it has been published for three days, so a release
+that is yanked or found to be compromised shortly after publication never
+reaches a PR. `internalChecksFilter: strict` keeps such updates out of branches
+entirely (they wait on the Dependency Dashboard).
+
+What the cooldown does not cover:
+
+- **No release timestamp** (Docker tags and digests, some CDN packages):
+  `minimumReleaseAgeBehaviour: timestamp-optional` lets the update through
+  without the cooldown instead of blocking it forever, so base-image security
+  refreshes are not held back.
+- **Transitive versions chosen during any lock regeneration.** When Renovate
+  bumps a direct dependency it re-runs `uv pip compile` for the locks, and the
+  resolver may pick a newer transitive dependency of that package; Renovate
+  does not age-check what the resolver picks.
+- **Weekly lock file maintenance.** Renovate does not apply `minimumReleaseAge`
+  to the `lockFileMaintenance` PR, which re-resolves every transitive
+  dependency to its latest version. It stays enabled as a documented
+  exception: it is the only route by which transitive security fixes reach the
+  hash-pinned locks, and it still arrives only as a PR for review.
+
+For the last two, check the lock diff in the PR: if any changed package was
+published in the last three days, close the PR (Renovate retries next run) or
+wait before merging. Every update, covered or not, arrives only as a PR.
+
 The Dependency Dashboard issue lists pending, rate-limited and failed updates.
 Triage it weekly:
 

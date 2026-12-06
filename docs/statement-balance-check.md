@@ -8,9 +8,15 @@ convention. The opening day is exclusive, the closing day inclusive. If a
 source gives intraday cutoffs or unclear coverage, do not round them to whole
 days and claim the result is verified. Supply plain Python `date` objects for
 balance points, postings, and window boundaries. A raw source `datetime`
-returns `failed/invalid_input`, not an out-of-window result. The OFX
-integration must establish whole-day ledger semantics before converting a
-timestamp to `date`; refer to #52 for the source-adapter test.
+returns `failed/invalid_input`, not an out-of-window result. The OFX/QFX adapter in `worker/parsers/ofx_balance.py` reads the parser's
+`posted_on` and `ledger_balance_on` projections; it does not convert arbitrary
+timestamps passed in their place. Supply rows from one statement in one
+parse result, the matching source account and currency, and an independently
+obtained opening balance. Before passing `complete=True`, establish that
+the source covers every whole day in the window and that its balance points
+describe the same ledger. The presence of date projections or declared
+statement dates does not establish this. The adapter is not wired into
+live imports.
 
 - **Verified:** opening plus signed postings equals the supplied closing
   balance exactly, with no tolerance or implicit rounding.

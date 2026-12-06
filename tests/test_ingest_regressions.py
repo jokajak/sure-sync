@@ -172,6 +172,9 @@ def ingest_setup(request, monkeypatch, tmp_path):
 
     monkeypatch.setattr("watchdog.observers.polling.PollingObserver", OneShotObserver)
     monkeypatch.setattr(time, "sleep", sleep)
+    # Keep the independent statement-stability clock out of the loop stub.
+    readiness = import_module("worker.handlers.intake_readiness")
+    monkeypatch.setattr(readiness, "sleep", lambda _seconds: None)
 
     @contextmanager
     def dashboard():
