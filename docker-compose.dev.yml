@@ -3,11 +3,14 @@ services:
     build: 
       context: .
       target: worker-stage
+      args:
+        INSTALL_POSTGRES: "${INSTALL_POSTGRES:-false}"
     container_name: sure-sync-worker
     env_file:
       - .env
     environment:
       - CONSUME_PATH=/app/consume
+      - DATA_PATH=/app/data
       - PROCESSED_DIR=/app/consume/processed
       - FAILED_DIR=/app/consume/failed
     volumes:
@@ -19,9 +22,13 @@ services:
     build: 
       context: .
       target: web-stage
+      args:
+        INSTALL_POSTGRES: "${INSTALL_POSTGRES:-false}"
     container_name: sure-sync-web
     env_file:
       - .env
+    environment:
+      - DATA_PATH=/app/data
     ports:
       - "9000:8000"
     volumes:

@@ -223,7 +223,7 @@ def test_cross_format_binding_requires_consistent_residual_count():
     decision = incomplete.decisions[0]
     assert decision.outcome == Outcome.REVIEW
     assert decision.reason == Reason.COVERAGE_SHORTFALL
-    assert decision.canonical_ids == ("csv-history",)
+    assert decision.canonical_ids == ("csv-history", "stable-history")
     assert incomplete.unconfirmed_canonical_ids == ("csv-history", "stable-history")
 
     complete = plan_reconciliation(
@@ -235,3 +235,24 @@ def test_cross_format_binding_requires_consistent_residual_count():
     ]
     assert all(decision.outcome == Outcome.MATCH for decision in complete.decisions)
     assert not complete.unconfirmed_canonical_ids
+
+
+@pytest.mark.parametrize("coverage", [[], COVERAGE])
+def test_reissued_stable_ref_goes_to_review(coverage):
+    old = Canonical("previous", KEY, "old-id")
+    rows = [Observation("input", KEY, "replacement-id")]
+    plan = plan_reconciliation(rows, [old], coverage)
+
+    assert plan.decisions[0].outcome == Outcome.REVIEW
+    assert plan.decisions[0].reason == Reason.POSSIBLE_REISSUED_REF
+    assert plan.decisions[0].canonical_ids == ("previous",)
+
+
+def test_new_ref_and_ref_less_row_do_not_compete_for_unmatched_known_ref():
+    history = [Canonical("previous", KEY, "old-id")]
+    rows = [Observation("new-id", KEY, "another-id"), Observation("no-id", KEY)]
+    for order in (rows, list(reversed(rows))):
+        plan = plan_reconciliation(order, history, COVERAGE)
+        assert all(item.outcome == Outcome.REVIEW for item in plan.decisions)
+        assert all(item.canonical_ids == ("previous",) for item in plan.decisions)
+        assert plan.unconfirmed_canonical_ids == ("previous",)

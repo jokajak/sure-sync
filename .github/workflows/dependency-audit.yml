@@ -1,0 +1,65 @@
+name: Dependency and container audit
+
+on:
+  pull_request:
+    paths:
+      - requirements.txt
+      - Dockerfile
+      - .github/workflows/dependency-audit.yml
+  schedule:
+    - cron: '31 7 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Audit resolved Python dependencies
+        shell: bash
+        run: |
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          python3 -m venv "$work/venv"
+          "$work/venv/bin/python" -m pip install --disable-pip-version-check 'pip-audit==2.10.1'
+          rc=0
+          "$work/venv/bin/pip-audit" --strict -r requirements.txt --format json --output "$work/result.json" >/dev/null 2>&1 || rc=$?
+          if [[ "$rc" -gt 1 ]] || ! jq -e '.dependencies | type == "array"' "$work/result.json" >/dev/null 2>&1; then
+            echo "::error::Python dependency scan did not complete."
+            exit 1
+          fi
+          if [[ "$rc" -ne 0 ]] && ! jq -e 'any(.dependencies[]; (.vulns // [] | length) > 0)' "$work/result.json" >/dev/null; then
+            echo "::error::Python dependency scan failed without validated findings."
+            exit 1
+          fi
+          # Print public advisory IDs only; do not publish raw scanner reports.
+          jq -r '[.dependencies[].vulns[]?.id] | unique | sort | if length == 0 then "Python audit: no known advisories." else "Python advisories (review): " + join(", ") end' "$work/result.json"
+      - name: Build and audit worker and web images
+        shell: bash
+        run: |
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          name=trivy_0.77.0_Linux-64bit.tar.gz
+          curl --fail --silent --show-error --location --retry 2 \
+            "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/$name" \
+            --output "$work/$name"
+          (cd "$work" && echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $name" | sha256sum -c -)
+          tar -xzf "$work/$name" -C "$work" trivy
+          mkdir "$work/context"
+          git archive HEAD | tar -xf - -C "$work/context"
+          for target in worker-stage web-stage; do
+            docker build --pull --target "$target" -t "sure-sync-audit:$target" "$work/context"
+            docker save -o "$work/image.tar" "sure-sync-audit:$target"
+            (cd "$work" && ./trivy image --input image.tar --scanners vuln --pkg-types os,library \
+              --severity HIGH,CRITICAL --format json --output result.json --exit-code 0)
+            jq -e '.Results | type == "array"' "$work/result.json" >/dev/null
+            printf '%s: ' "$target"
+            jq -r '[.Results[].Vulnerabilities[]?.VulnerabilityID] | unique | sort | if length == 0 then "no HIGH/CRITICAL advisories." else "HIGH/CRITICAL advisories (review): " + join(", ") end' "$work/result.json"
+            rm "$work/image.tar" "$work/result.json"
+          done

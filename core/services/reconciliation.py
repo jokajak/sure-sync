@@ -69,6 +69,7 @@ class Reason(StrEnum):
     UNCERTAIN_COVERAGE = "uncertain_coverage"
     COVERAGE_SHORTFALL = "coverage_shortfall"
     MIXED_REFS = "mixed_refs"
+    POSSIBLE_REISSUED_REF = "possible_reissued_ref"
     NEAR_DATE = "near_date"
 
 
@@ -220,7 +221,7 @@ def plan_reconciliation(
         without_ref = [row for row in group if row.stable_ref is None]
         unreferenced = [item for item in available if item.stable_ref is None]
 
-        if with_ref and unreferenced:
+        if with_ref and available:
             # Permit binding only when the residual group is genuinely 1:1.
             # A different unmatched stable ID still counts against complete
             # coverage, even though it is not itself a compatible candidate.
@@ -228,23 +229,23 @@ def plan_reconciliation(
             if (
                 covered
                 and len(group) == len(available) == 1
+                and unreferenced
                 and unreferenced[0].canonical_id not in reserved
             ):
                 decide(with_ref[0], Outcome.MATCH, Reason.OCCURRENCE, unreferenced)
             else:
-                reason = (
-                    Reason.COVERAGE_SHORTFALL
-                    if covered and len(group) < len(available)
-                    else Reason.MIXED_REFS
-                )
-                for row in with_ref:
-                    decide(row, Outcome.REVIEW, reason, unreferenced)
-                for row in without_ref:
+                if covered and len(group) < len(available):
+                    reason = Reason.COVERAGE_SHORTFALL
+                elif len(unreferenced) < len(available):
+                    # The bank may have issued a new ID for an old row. Do not
+                    # bind it or guess which row is new from content alone.
+                    reason = Reason.POSSIBLE_REISSUED_REF
+                else:
+                    reason = Reason.MIXED_REFS
+                for row in group:
                     decide(row, Outcome.REVIEW, reason, available)
             continue
 
-        # Other known stable IDs cannot match a row with a different valid
-        # stable ID, regardless of whether the transaction content is equal.
         for row in with_ref:
             new_candidates.append((row, Reason.NO_CANDIDATE))
 
