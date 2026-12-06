@@ -6,9 +6,14 @@ the entire repository, or pass a base commit to scope the workflow audit
 to changes since that commit. The scanners analyze source without importing
 the application, contacting Sure, or requiring deployment credentials.
 
-- Bandit checks `core/`, `worker/` and `web/` on every PR. It gates
-  medium-or-higher severity, high-confidence findings. The initial tree
-  has no findings at that threshold.
+- Bandit checks every git-tracked `*.py` file outside `tests/` on every
+  PR, so new top-level packages are covered without editing the script.
+  It gates medium-or-higher severity, high-confidence findings. The
+  initial tree has no findings at that threshold. The script prints
+  Bandit's exit status and reports either "Python scan found issues"
+  (findings, listed as rule IDs and locations) or "Python scan errored
+  (tool failure)" (Bandit failed or could not parse a file, which it
+  otherwise reports with exit status 0). Both fail the check.
 - zizmor checks new or changed workflows as they would merge, offline,
   on medium-or-higher severity and confidence. This includes checks for
   action pins, permissions, and privileged execution of PR code. The
@@ -20,7 +25,8 @@ and does not upload any reports. To diagnose a check, run the appropriate
 scanner locally:
 
 ```sh
-bandit --severity-level medium --confidence-level high --ignore-nosec -r core worker web
+git ls-files -z -- '*.py' ':!:tests/**' | xargs -0 \
+  bandit --severity-level medium --confidence-level high --ignore-nosec --
 zizmor --offline --no-config --no-ignores --strict-collection \
   --min-severity medium --min-confidence medium .github/workflows/
 ```

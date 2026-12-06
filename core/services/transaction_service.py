@@ -7,6 +7,7 @@ from core.db import get_engine
 from core.models.creation_result import CreationResult
 from core.models.transaction import Transaction
 from core.models.transaction_db import Transaction as TransactionDb
+from core.money import to_api_string
 
 
 def create_transaction(
@@ -17,7 +18,7 @@ def create_transaction(
             account_id=account_id,
             date=transaction.date,
             description=transaction.description,
-            amount=float(transaction.amount),
+            amount=to_api_string(transaction.amount),
             currency=transaction.currency,
             nature=transaction.nature,
             is_successful=result.is_successful,

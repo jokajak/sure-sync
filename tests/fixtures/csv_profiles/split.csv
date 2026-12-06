@@ -1,0 +1,5 @@
+Synthetic institution export
+Date;Details;Paid Out;Paid In;CCY
+2026-12-03;Sample purchase;8,500;0;EUR
+2026-12-04;Sample refund;;8,500;EUR
+2026-12-05;Opening marker;0,000;;EUR

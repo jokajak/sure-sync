@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sure-sync"
-version = "0.1.0"
+# Version lives in core/_version.py, the single source release tooling bumps.
+dynamic = ["version"]
 description = "Sync bank OFX exports into Sure finance, locally."
 readme = "README.md"
 license = "MIT"
@@ -34,6 +35,9 @@ sure-sync = "sure_sync_cli.main:main"
 
 [project.urls]
 Homepage = "https://github.com/jokajak/sure-sync"
+
+[tool.setuptools.dynamic]
+version = { attr = "core._version.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["core", "core.*", "sure_sync_cli", "sure_sync_cli.*"]
