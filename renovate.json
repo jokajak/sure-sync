@@ -1,0 +1,162 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard",
+    "helpers:pinGitHubActionDigests",
+    "docker:pinDigests"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "timezone": "Etc/UTC",
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "semanticCommits": "enabled",
+  "platformAutomerge": false,
+  "pip-compile": {
+    "managerFilePatterns": [
+      "/(^|/)requirements(-[a-z0-9]+)?\\.lock$/"
+    ]
+  },
+  "docker-compose": {
+    "enabled": true
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": [
+      "before 6am on monday"
+    ],
+    "automerge": false,
+    "semanticCommitType": "deps",
+    "semanticCommitScope": "python"
+  },
+  "packageRules": [
+    {
+      "description": "Dev and CI-only updates do not ship in images: chore(deps)",
+      "matchPackageNames": [
+        "*"
+      ],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "deps"
+    },
+    {
+      "description": "Runtime Python dependencies ship in the images: deps(python)",
+      "matchManagers": [
+        "pip-compile"
+      ],
+      "semanticCommitType": "deps",
+      "semanticCommitScope": "python"
+    },
+    {
+      "description": "The Dockerfile base image ships in the images: deps(docker)",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "semanticCommitType": "deps",
+      "semanticCommitScope": "docker"
+    },
+    {
+      "description": "Group minor and patch updates per ecosystem; majors stay separate",
+      "matchManagers": [
+        "pip-compile"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "runtime Python dependencies non-major"
+    },
+    {
+      "matchManagers": [
+        "pip_requirements"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "Python dev tools non-major"
+    },
+    {
+      "matchManagers": [
+        "dockerfile",
+        "docker-compose"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "Docker images non-major"
+    },
+    {
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "GitHub Actions non-major"
+    },
+    {
+      "description": "Automerge patch and digest updates once all status checks pass",
+      "matchUpdateTypes": [
+        "patch",
+        "digest"
+      ],
+      "automerge": true
+    },
+    {
+      "description": "Parsing and database behaviour: always review by hand",
+      "matchPackageNames": [
+        "ofxparse",
+        "sqlmodel",
+        "sqlalchemy",
+        "alembic",
+        "/^psycopg/"
+      ],
+      "automerge": false,
+      "groupName": null
+    },
+    {
+      "description": "Python base-image minor/major bumps need the locks regenerated for the new Python version",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "python",
+        "docker.io/library/python"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "major"
+      ],
+      "automerge": false,
+      "groupName": null
+    },
+    {
+      "description": "Keep the project's own published images on their release tags in docker-compose.yml",
+      "matchManagers": [
+        "docker-compose"
+      ],
+      "matchPackageNames": [
+        "/^ghcr\\.io/[^/]+/sure-sync/"
+      ],
+      "pinDigests": false
+    },
+    {
+      "description": "Lock inputs are updated by the pip-compile manager together with their locks",
+      "matchManagers": [
+        "pip_requirements"
+      ],
+      "matchFileNames": [
+        "requirements.txt",
+        "requirements-postgres.txt"
+      ],
+      "enabled": false
+    }
+  ]
+}

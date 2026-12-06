@@ -26,3 +26,12 @@ touched files must pass. Unchanged legacy code has not yet been reformatted;
 keep cleanup needed on a changed file separate from behavior changes where
 practical. Do not commit real transactions, exports, credentials, or settings to
 this public repository. Use synthetic fixtures.
+
+## Dependencies
+
+Edit `requirements.txt` or `requirements-postgres.txt`, then regenerate the
+hash-pinned locks and commit them together; the image and CI install only the
+locks. To run the tests, install a lock with `--require-hashes` and then
+`requirements-test.txt`. The commands, and how Renovate update PRs are triaged
+via the Dependency Dashboard, are in
+[docs/dependencies.md](docs/dependencies.md).
