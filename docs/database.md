@@ -206,9 +206,11 @@ candidate IDs. Before writing, every MATCH target and every REVIEW candidate
 must exist, belong to the import's account and have the row's currency, and
 every row's currency must equal the import's currency when it declares one;
 otherwise `OutOfScopeError` is raised. The planner keys stable references by
-account only, so `planning_inputs` limits history to the import's currency
-when it declares one (#36: compare references only within one account and
-currency). On any error nothing is written and the import stays `pending`. The database allows at most one observation per
+account and currency (#77), and `planning_inputs` also limits history to the
+import's currency when it declares one (#36: compare references only within
+one account and currency). An import without a declared currency (for example
+a multi-currency CSV) gets the whole account's history, and a reference reused
+across currencies plans as NEW in each currency. On any error nothing is written and the import stays `pending`. The database allows at most one observation per
 canonical transaction per import (`UNIQUE (import_id, canonical_id)`; rows in
 review hold NULL, which never conflicts), and a review row can never hold a
 link.

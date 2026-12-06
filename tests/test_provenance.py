@@ -656,14 +656,44 @@ def test_candidates_in_another_currency_are_rejected(engine):
         engine, imported.id, euro_rows, plan_reconciliation(euro_rows, ())
     )
 
-    # The planner keys stable refs by account only, so planning_inputs scopes
-    # history to the statement's currency: the EUR canonical is not a
-    # candidate and the USD row is new.
+    # planning_inputs scopes history to the statement's currency: the EUR
+    # canonical is not a candidate and the USD row is new.
     inputs = prov.planning_inputs(engine, imported.id)
     assert inputs.history == ()
     plan = plan_reconciliation(rows, inputs.history, inputs.coverage)
     assert plan.decisions[0].outcome == Outcome.NEW
     assert apply(engine, imported.id, rows, plan).outcome == ImportOutcome.SUCCEEDED
+
+
+def test_reused_ref_across_currencies_without_declared_currency(engine):
+    """#74: an import with no declared currency sees the whole account's
+    history. The planner scopes stable refs by currency, so a USD row reusing
+    an EUR canonical's FITID is NEW, not a cross-currency candidate."""
+    account_id = make_account(engine)
+    euro, _ = import_and_apply(
+        engine,
+        account_id,
+        SHA_A,
+        [obs("e", fp(account_id, 2, "-5", "eur", currency="EUR"), "FIT-E")],
+        currency="EUR",
+    )
+    (euro_id,) = euro.created
+
+    rows = [
+        obs("u", fp(account_id, 3, "-7", "usd"), "FIT-E"),
+        obs("e2", fp(account_id, 2, "-5", "eur", currency="EUR"), "FIT-E"),
+    ]
+    imported, _ = record(engine, account_id, SHA_B)  # no declared currency
+    inputs = prov.planning_inputs(engine, imported.id)
+    assert [c.canonical_id for c in inputs.history] == [euro_id]
+    plan = plan_reconciliation(rows, inputs.history, inputs.coverage)
+    assert [(d.outcome, d.canonical_ids) for d in plan.decisions] == [
+        (Outcome.NEW, ()),
+        (Outcome.MATCH, (euro_id,)),
+    ]
+    result = apply(engine, imported.id, rows, plan)
+    assert result.outcome == ImportOutcome.SUCCEEDED
+    assert table_count(engine, "canonical_transaction") == 2
 
 
 # ------------------------------------------------ SQLite refresh races (#73)
