@@ -1,4 +1,5 @@
-from core.helpers.logger import log
+from core.helpers.logger import log, log_sensitive
+from core.helpers.redact import mask_account
 from core.models.creation_result import (
     CREATED,
     DUPLICATE,
@@ -159,7 +160,15 @@ class TransactionsClient:
             value is None or (isinstance(value, str) and not value.strip())
             for value in required
         ):
-            log(f"[ERROR] Missing required transaction fields: {required}")
+            missing = [
+                n
+                for n, v in zip(
+                    ("account_id", "date", "amount", "name"), required, strict=True
+                )
+                if v is None or (isinstance(v, str) and not v.strip())
+            ]
+            log(f"txn.invalid missing={','.join(missing)}")
+            log_sensitive(f"Missing required transaction fields: {required}")
             return CreationResult(
                 is_successful=False,
                 is_duplicate=False,
@@ -171,14 +180,19 @@ class TransactionsClient:
         try:
             validate_sure_amount(transaction.amount)
         except AmountError as e:
-            log(f"[ERROR] Unsupported transaction amount: {e}")
+            # The AmountError text quotes the amount: sensitive log only.
+            log("txn.invalid reason=amount")
+            log_sensitive(f"Unsupported transaction amount: {e}")
             return CreationResult(
                 is_successful=False, is_duplicate=False, message=str(e), status=INVALID
             )
 
         # checking if the transaction exists
         if self.exists(transaction):
-            log(
+            # Default log: event code + masked account only. Payee, amount
+            # and date are written only with LOG_SENSITIVE=true.
+            log(f"txn.duplicate account={mask_account(transaction.account_id)}")
+            log_sensitive(
                 f"[DUPLICATE] Transaction skipped | "
                 f"Account: {transaction.account_id} | "
                 f"Date: {transaction.date} | "
@@ -195,9 +209,10 @@ class TransactionsClient:
             )
 
         if self.legacy_opposite_sign_candidate(transaction):
-            # Do not post and do not touch the remote row. Deliberately no
-            # payee or amount in this log line.
-            log(
+            # Do not post and do not touch the remote row. Default log: event
+            # code + masked account only; the date only with LOG_SENSITIVE.
+            log(f"txn.review account={mask_account(transaction.account_id)}")
+            log_sensitive(
                 f"[REVIEW] Transaction not sent, legacy opposite-sign candidate | "
                 f"Account: {transaction.account_id} | "
                 f"Date: {transaction.date}"
@@ -210,7 +225,7 @@ class TransactionsClient:
             )
 
         payload = {"transaction": transaction.to_json()}
-        log(
+        log_sensitive(
             f"[CREATE] Creating transaction | "
             f"Account: {transaction.account_id} | "
             f"Date: {transaction.date} | "
@@ -220,7 +235,8 @@ class TransactionsClient:
         )
 
         response = self.base.post("/transactions", json=payload)
-        log(f"Transaction created: {response}")
+        log(f"txn.create ok account={mask_account(transaction.account_id)}")
+        log_sensitive(f"Transaction created: {response}")
         # return response.get("transaction", response)
         return CreationResult(
             is_successful=True,

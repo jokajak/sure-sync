@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from core.helpers import file
+from core.helpers.labels import file_label
 from core.models.stats import AppStats
 
 STATEMENT_ONE = b"<OFX><STMTTRN><DTPOSTED>20260102<TRNAMT>-4.50</STMTTRN></OFX>"
@@ -151,8 +152,9 @@ def test_failure_to_archive_failed_input_returns_and_records_safe_status(
     assert source.read_bytes() == STATEMENT_ONE
     saved = AppStats.load(str(tmp_path / "stats.json"))
     assert saved.metrics.failed == 1
-    assert saved.last_file == "incoming statement"
-    assert saved.last_error == "Archiving failed; the worker did not remove the input."
+    # Only the opaque label and a fixed code reach stats.json (#44).
+    assert saved.last_file == file_label("synthetic.ofx")
+    assert saved.last_error == "archive_error:not_removed"
 
 
 @pytest.mark.parametrize("unsupported_operation", ["link", "directory_sync"])
@@ -196,7 +198,6 @@ def test_unsupported_processed_archive_blocks_all_sure_requests(
     assert not any(path.is_file() for path in (tmp_path / "processed").rglob("*"))
     saved = AppStats.load(str(tmp_path / "stats.json"))
     assert saved.metrics.failed == 1
-    assert saved.last_file == "incoming statement"
-    assert (
-        saved.last_error == "Archive destination unavailable; no Sure writes attempted."
-    )
+    # Only the opaque label and a fixed code reach stats.json (#44).
+    assert saved.last_file == file_label("synthetic.ofx")
+    assert saved.last_error == "archive_error:unavailable"
