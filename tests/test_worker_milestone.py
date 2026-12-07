@@ -244,7 +244,9 @@ def browser(pilot, monkeypatch):
         yield client
 
 
-def preview_upload(browser, data, kind="qfx", **extra):
+def preview_upload(
+    browser, data, kind="qfx", *, auth=("test-user", "test-placeholder"), **extra
+):
     return browser.post(
         "/api/statement-upload/preview",
         headers={
@@ -253,12 +255,12 @@ def preview_upload(browser, data, kind="qfx", **extra):
             "X-Statement-Format": kind,
             **extra,
         },
-        auth=("test-user", "test-placeholder"),
+        auth=auth,
         content=data,
     )
 
 
-def confirm_upload(browser, preview):
+def confirm_upload(browser, preview, *, auth=("test-user", "test-placeholder")):
     return browser.post(
         "/api/statement-upload/confirm",
         headers={
@@ -266,7 +268,7 @@ def confirm_upload(browser, preview):
             "X-Statement-Token": preview["token"],
             "X-Statement-Proof": preview["proof"],
         },
-        auth=("test-user", "test-placeholder"),
+        auth=auth,
     )
 
 
@@ -335,6 +337,36 @@ def test_browser_auth_size_format_and_csrf(browser, pilot, monkeypatch):
     monkeypatch.delenv("DASHBOARD_PASSWORD")
     assert browser.post(endpoint).status_code == 404
     assert totals(engine) == (0, 0, 0)
+
+
+def test_private_network_upload_keeps_preview_and_confirm_checks(
+    browser, pilot, monkeypatch
+):
+    inbox, remote, _, watcher, _, _, _ = pilot
+    monkeypatch.delenv("DASHBOARD_USERNAME")
+    monkeypatch.delenv("DASHBOARD_PASSWORD")
+    monkeypatch.setenv("SURE_SYNC_ALLOW_UNAUTHENTICATED_UPLOADS", "true")
+    endpoint = "/api/statement-upload/preview"
+    assert browser.post(endpoint).status_code == 403
+    assert (
+        preview_upload(
+            browser, statement(1), auth=None, **{"Sec-Fetch-Site": "cross-site"}
+        ).status_code
+        == 403
+    )
+    response = preview_upload(browser, statement(1), kind="ofx", auth=None)
+    assert response.status_code == 200
+    preview = response.json()
+    watcher.process_existing_files(inbox)
+    assert not remote.posts
+    assert (
+        confirm_upload(browser, {**preview, "proof": "0" * 64}, auth=None).status_code
+        == 409
+    )
+    assert confirm_upload(browser, preview, auth=None).status_code == 202
+    assert confirm_upload(browser, preview, auth=None).status_code == 409
+    watcher.process_existing_files(inbox)
+    assert len(remote.posts) == 1
 
 
 def test_browser_refuses_changed_file_or_plan(browser, pilot):
