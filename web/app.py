@@ -51,6 +51,26 @@ def startup_event():
 #     return {"status": "online"}
 
 
+def _sure_account_options(accounts: list[dict]) -> list[dict[str, str]]:
+    options = []
+    for account in accounts:
+        label = account["name"]
+        institution = account.get("institution_name")
+        if isinstance(institution, str) and institution.strip():
+            label += f" ({institution.strip()})"
+        if currency := account.get("currency"):
+            label += f" ({currency})"
+        classification = "/".join(
+            str(account[key]).title()
+            for key in ("classification", "account_type")
+            if account.get(key)
+        )
+        if classification:
+            label += f" [{classification}]"
+        options.append({"id": str(account["id"]), "label": label})
+    return options
+
+
 @app.get("/")
 def home(
     request: Request,
@@ -95,7 +115,7 @@ def home(
         name="index.html",
         headers={"Cache-Control": "no-store"},
         context={
-            "sure_accounts": sure_accounts,
+            "sure_accounts": _sure_account_options(sure_accounts),
             "uploads_enabled": uploads_enabled(),
             "filtered_accounts": filtered_accounts,
             "recent_transactions": recent_transactions,
@@ -126,14 +146,13 @@ def settings(request: Request):
 
 @app.get("/settings/accounts", response_class=HTMLResponse)
 def accounts(request: Request):
-    sure_accounts = api_client.get_accounts()
+    sure_accounts = _sure_account_options(api_client.get_accounts())
     accounts = get_accounts()
-    sure_account_names = {
-        str(account["id"]): account["name"] for account in sure_accounts
-    }
+    sure_account_names = {account["id"]: account["label"] for account in sure_accounts}
     return templates.TemplateResponse(
         request=request,
         name="accounts.html",
+        headers={"Cache-Control": "no-store"},
         context={
             "sure_accounts": sure_accounts,
             "accounts": accounts,
