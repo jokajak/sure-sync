@@ -2,14 +2,14 @@ from datetime import datetime
 from typing import Annotated
 from urllib.parse import urlencode
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from core.clients.api_client import ApiClient
 from core.config import API_KEY, API_URL
-from core.db import init_db
+from core.db import get_engine, init_db
 from core.helpers.file import apply_umask
 from core.services.account_service import get_accounts
 from core.services.transaction_service import (
@@ -21,8 +21,9 @@ from core.services.transaction_service import (
 )
 from web.auth import BasicAuthMiddleware, log_auth_status
 from web.routes.api import router as api_router
+from web.routes.uploads import mapped_uploads_enabled, uploads_enabled
 from web.routes.uploads import router as upload_router
-from web.routes.uploads import uploads_enabled
+from worker.mapped_upload import MappedUploadError, mapped_route, mapping_tag
 
 # Restrict permissions of files we create (sqlite db, stats.json)
 apply_umask()
@@ -157,6 +158,7 @@ def accounts(request: Request):
             "sure_accounts": sure_accounts,
             "accounts": accounts,
             "sure_account_names": sure_account_names,
+            "mapped_uploads_enabled": mapped_uploads_enabled(),
         },
     )
 
@@ -165,8 +167,43 @@ def accounts(request: Request):
 def upload(request: Request):
     if not uploads_enabled():
         raise HTTPException(404, "Browser uploads are not enabled.")
+    if mapped_uploads_enabled():
+        return RedirectResponse(url="/settings/accounts", status_code=303)
     return templates.TemplateResponse(
         request=request,
         name="upload.html",
         headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/settings/accounts/{account_id}/upload", response_class=HTMLResponse)
+def upload_for_account(
+    request: Request, account_id: Annotated[int, Path(ge=1, lt=10**18)]
+):
+    if not mapped_uploads_enabled():
+        raise HTTPException(404, "Saved account uploads are not enabled.")
+    try:
+        route, account_name = mapped_route(get_engine(), account_id)
+    except MappedUploadError as error:
+        raise HTTPException(409, str(error)) from None
+    target = next(
+        (
+            a["label"]
+            for a in _sure_account_options(api_client.get_accounts())
+            if a["id"] == route.binding.sure_account_id
+        ),
+        None,
+    )
+    if target is None:
+        raise HTTPException(409, "The mapped Sure account is not available.")
+    return templates.TemplateResponse(
+        request=request,
+        name="upload.html",
+        headers={"Cache-Control": "no-store"},
+        context={
+            "account_id": account_id,
+            "account_name": account_name,
+            "sure_target": target,
+            "binding_tag": mapping_tag(route),
+        },
     )

@@ -67,6 +67,9 @@
                         </div>
 
                         <div class="actions">
+                            {% if mapped_uploads_enabled and account.sure_account_id | string in sure_account_names %}
+                                <a class="btn btn-edit" href="/settings/accounts/{{ account.id }}/upload">Upload</a>
+                            {% endif %}
                             <button
                                 class="btn btn-edit"
                                 onclick="editAccount('{{ account.id }}')"

@@ -65,11 +65,21 @@ def verify_route(engine: Engine, route: ImportRoute) -> str:
 
 class MilestoneProcessor:
     def __init__(
-        self, engine, client, route, *, processed_dir, failed_dir, stats, stats_path
+        self,
+        engine,
+        client,
+        route,
+        *,
+        processed_dir,
+        failed_dir,
+        stats,
+        stats_path,
+        mapped_upload=False,
     ):
         self.engine = engine
         self.client = client
         self.route = route
+        self.mapped_upload = mapped_upload
         self.processed_dir = Path(processed_dir)
         self.failed_dir = Path(failed_dir)
         self.stats = stats
@@ -90,11 +100,11 @@ class MilestoneProcessor:
             sure_account_id=self.route.binding.sure_account_id,
         )
 
-    def process(self, file_path):
+    def process(self, file_path, *, expected_sha256=None):
         with self.lock:
-            self._process(Path(file_path))
+            self._process(Path(file_path), expected_sha256)
 
-    def _process(self, path):
+    def _process(self, path, expected_sha256):
         label = file_label(path.name)
         identity = snapshot(path)
         if identity is None:
@@ -109,11 +119,23 @@ class MilestoneProcessor:
                 binding=self.route.binding,
                 csv_profile=self.route.csv_profile,
                 complete_ofx=self.route.complete_ofx,
+                mapped_upload=self.mapped_upload,
             )
             if snapshot(path) != identity:
                 log(f"intake.changed file={label}")
                 return
             dates = [row.fingerprint.posted_on for row in statement.observations]
+            if (
+                expected_sha256 is not None
+                and statement.evidence.file_sha256 != expected_sha256
+            ):
+                raise ValueError("Upload changed after confirmation.")
+            if self.mapped_upload:
+                from worker.mapped_upload import mapped_route
+
+                current, _ = mapped_route(self.engine, self.route.account_id)
+                if current != self.route:
+                    raise ValueError("Saved mapping changed after confirmation.")
             # The archive name uses the row extrema. They are never evidence of
             # complete statement coverage.
             processed = archive_file(

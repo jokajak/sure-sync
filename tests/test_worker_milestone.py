@@ -386,3 +386,134 @@ def test_browser_refuses_changed_file_or_plan(browser, pilot):
     stage(inbox, watcher, "existing.qfx", data)
     assert confirm_upload(browser, preview).status_code == 409
     assert len(remote.posts) == 1 and totals(engine) == (1, 1, 1)
+
+
+@pytest.fixture
+def mapped_browser(browser, pilot, monkeypatch):
+    from handlers.ofx_handler import OFXHandler
+
+    from worker.handlers.intake_readiness import StabilityPolicy
+    from worker.mapped_upload import MAPPED_UPLOAD_PREFIX, process_mapped_upload
+
+    inbox, remote, engine, _, _, route_path, stats = pilot
+    monkeypatch.delenv("SURE_SYNC_IMPORT_ROUTE")
+    route_path.unlink()
+    monkeypatch.delenv("DASHBOARD_USERNAME")
+    monkeypatch.delenv("DASHBOARD_PASSWORD")
+    monkeypatch.setenv("SURE_SYNC_ALLOW_UNAUTHENTICATED_UPLOADS", "true")
+
+    def process(path):
+        process_mapped_upload(
+            path,
+            engine,
+            TransactionsClient(remote),
+            processed_dir=inbox / "processed",
+            failed_dir=inbox / "failed",
+            stats=stats,
+            stats_path=str(inbox / "stats.json"),
+        )
+
+    return OFXHandler(
+        process,
+        inbox=inbox,
+        browser_prefix=MAPPED_UPLOAD_PREFIX,
+        policy=StabilityPolicy(2, 0.002, 0.08),
+    )
+
+
+def mapped_headers(engine):
+    from worker.mapped_upload import mapped_route, mapping_tag
+
+    route, _ = mapped_route(engine, 1)
+    return {"X-Statement-Account": "1", "X-Statement-Binding": mapping_tag(route)}
+
+
+def confirm_mapped(browser, headers, preview):
+    return browser.post(
+        "/api/statement-upload/confirm",
+        headers={
+            "X-Sure-Sync-Upload": "confirm",
+            "X-Statement-Token": preview["token"],
+            "X-Statement-Proof": preview["proof"],
+            **headers,
+        },
+    )
+
+
+@pytest.mark.parametrize("kind", ["ofx", "qfx"])
+def test_mapped_card_upload_without_route_or_bank_id(
+    browser, mapped_browser, pilot, kind
+):
+    inbox, remote, engine, _, _, _, _ = pilot
+    with Session(engine) as session:
+        account = session.get(Account, 1)
+        account.account_id = "000004321"
+        account.bank_id = ""
+        session.add(account)
+        session.commit()
+    headers = mapped_headers(engine)
+    data = (FIXTURES / "xml-card.qfx").read_bytes()
+    wrong = data.replace(b"000004321", b"999999999")
+    assert preview_upload(browser, data, kind, auth=None).status_code == 400
+    assert preview_upload(browser, wrong, kind, auth=None, **headers).status_code == 422
+    response = preview_upload(browser, data, kind, auth=None, **headers)
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert preview["new"] == 1
+    mapped_browser.process_existing_files(inbox)
+    assert not remote.posts and totals(engine) == (0, 0, 0)
+    assert confirm_mapped(browser, headers, preview).status_code == 202
+    assert confirm_mapped(browser, headers, preview).status_code == 409
+    mapped_browser.process_existing_files(inbox)
+    assert len(remote.posts) == 1 and remote.posts[0]["account_id"] == SURE_ACCOUNT
+    response = preview_upload(browser, data, kind, auth=None, **headers)
+    assert response.json()["exact_replay"]
+    assert confirm_mapped(browser, headers, response.json()).status_code == 202
+    mapped_browser.process_existing_files(inbox)
+    assert len(remote.posts) == 1 and totals(engine) == (1, 1, 1)
+
+
+@pytest.mark.parametrize("when", ["after_preview", "after_confirm", "bytes_changed"])
+def test_mapped_upload_does_not_send_after_a_change(
+    browser, mapped_browser, pilot, when
+):
+    from worker.mapped_upload import MAPPED_UPLOAD_PREFIX
+
+    inbox, remote, engine, _, _, _, _ = pilot
+    headers = mapped_headers(engine)
+    result = preview_upload(browser, statement(1), auth=None, **headers)
+    assert result.status_code == 200, result.text
+    preview = result.json()
+    if when != "after_preview":
+        assert confirm_mapped(browser, headers, preview).status_code == 202
+    if when == "bytes_changed":
+        (queued,) = inbox.glob(f"{MAPPED_UPLOAD_PREFIX}*")
+        queued.write_bytes(statement(2))
+    else:
+        with Session(engine) as session:
+            account = session.get(Account, 1)
+            account.sure_account_id = "reassigned-account"
+            session.add(account)
+            session.commit()
+    if when == "after_preview":
+        assert confirm_mapped(browser, headers, preview).status_code == 409
+    mapped_browser.process_existing_files(inbox)
+    assert not remote.posts and totals(engine) == (0, 0, 0)
+
+
+def test_mapped_upload_rejects_legacy_history_and_wrong_bank(
+    browser, mapped_browser, pilot
+):
+    from core.models.account_sync import AccountSync
+
+    _, remote, engine, _, _, _, _ = pilot
+    headers = mapped_headers(engine)
+    wrong_bank = statement(1).replace(b"123456780", b"987654321")
+    assert preview_upload(browser, wrong_bank, auth=None, **headers).status_code == 422
+    with Session(engine) as session:
+        session.add(AccountSync(account_id=1))
+        session.commit()
+    response = preview_upload(browser, statement(1), auth=None, **headers)
+    assert response.status_code == 422
+    assert "legacy file-drop imports" in response.json()["detail"]
+    assert not remote.posts

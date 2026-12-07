@@ -134,7 +134,23 @@ def _csv_rows(path: Path, profile: CsvProfile, account: str):
     return observations, display, None, None
 
 
-def _ofx_rows(path: Path, binding: AccountBinding, account: str):
+def _mapped_account_matches(observed: SourceAccount, expected: SourceAccount) -> bool:
+    # Here an operator explicitly selected the saved mapping. Compare the
+    # actual ACCTID; never guess a bank ID from FI tags or a display name.
+    if not expected.account_id or observed.account_id != expected.account_id:
+        return False
+    if observed.account_kind == "credit_card":
+        return not expected.bank_id and observed.bank_id is None
+    return (
+        observed.account_kind == "bank"
+        and bool(expected.bank_id)
+        and observed.bank_id == expected.bank_id
+    )
+
+
+def _ofx_rows(
+    path: Path, binding: AccountBinding, account: str, *, mapped_upload=False
+):
     try:
         rows = OfxParser().parse(path)
     except (
@@ -164,12 +180,15 @@ def _ofx_rows(path: Path, binding: AccountBinding, account: str):
             raise StatementPreparationError(
                 "Statement account evidence is missing or ambiguous."
             )
-        resolution = resolve_account(observed, [binding])
-        if (
-            resolution.reason != AccountResolutionReason.MATCHED
-            or resolution.sure_account_id != binding.sure_account_id
-            or (source_account is not None and observed != source_account)
-        ):
+        if mapped_upload:
+            matches = _mapped_account_matches(observed, binding.source)
+        else:
+            resolution = resolve_account(observed, [binding])
+            matches = (
+                resolution.reason == AccountResolutionReason.MATCHED
+                and resolution.sure_account_id == binding.sure_account_id
+            )
+        if not matches or (source_account is not None and observed != source_account):
             raise StatementPreparationError(
                 "Statement does not match the verified inbox account."
             )
@@ -223,6 +242,7 @@ def prepare_statement(
     binding: AccountBinding,
     csv_profile: CsvProfile | None = None,
     complete_ofx: bool = False,
+    mapped_upload: bool = False,
 ) -> PreparedStatement:
     """Normalize bytes from a trusted inbox, with no database or network I/O.
 
@@ -246,6 +266,8 @@ def prepare_statement(
     suffix = path.suffix.lower()
     if suffix not in OFX_SUFFIXES and suffix != ".csv":
         raise StatementPreparationError("Unsupported statement format.")
+    if mapped_upload and suffix not in OFX_SUFFIXES:
+        raise StatementPreparationError("Saved account uploads require OFX or QFX.")
     if suffix == ".csv" and not isinstance(csv_profile, CsvProfile):
         raise StatementPreparationError("CSV requires an explicit inbox profile.")
     if suffix in OFX_SUFFIXES and csv_profile is not None:
@@ -277,7 +299,7 @@ def prepare_statement(
                 )
             else:
                 observations, display, start, end = _ofx_rows(
-                    Path(snapshot.name), binding, account
+                    Path(snapshot.name), binding, account, mapped_upload=mapped_upload
                 )
     except (OSError, TypeError, ValueError) as error:
         if isinstance(error, StatementPreparationError):
