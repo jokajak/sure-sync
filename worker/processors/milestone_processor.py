@@ -9,7 +9,12 @@ from parsers.milestone_statement import prepare_statement
 from sqlalchemy import Engine
 from sqlmodel import Session
 
-from core.helpers.errors import IMPORT_NEEDS_REVIEW, classify_error
+from core.helpers.errors import (
+    IMPORT_NEEDS_REVIEW,
+    SURE_API_ERROR,
+    classify_error,
+    delivery_failed,
+)
 from core.helpers.file import (
     ArchiveError,
     archive_file,
@@ -136,6 +141,7 @@ class MilestoneProcessor:
             delivered = 0
             requested = set()
             unresolved = set()
+            unreachable = False
             for row in result.rows:
                 canonical = row.canonical_id
                 if canonical is None or canonical in requested:
@@ -165,7 +171,12 @@ class MilestoneProcessor:
                     delivered += 1
                 else:
                     unresolved.add(canonical)
-            if unresolved:
+                    if outcome.code == delivery_failed(f"{SURE_API_ERROR}:connection"):
+                        # Preserve the remaining canonical rows for replay after
+                        # Sure returns, not another retry cycle per row.
+                        unreachable = True
+                        break
+            if unresolved and not unreachable:
                 self._recover(timedelta(0))
                 unresolved = {
                     canonical
@@ -177,7 +188,14 @@ class MilestoneProcessor:
                 f"delivered={delivered} review={uncertain} unresolved={len(unresolved)}"
             )
             if uncertain or unresolved:
-                self._archive(path, review, identity, IMPORT_NEEDS_REVIEW)
+                self._archive(
+                    path,
+                    review,
+                    identity,
+                    f"{SURE_API_ERROR}:connection"
+                    if unreachable
+                    else IMPORT_NEEDS_REVIEW,
+                )
             else:
                 self._archive(path, processed, identity)
         except Exception as error:

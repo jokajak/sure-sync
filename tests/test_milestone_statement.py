@@ -81,6 +81,24 @@ def test_trusted_ofx_completion_uses_declared_dates(adapter, tmp_path):
 
 
 @pytest.mark.parametrize(
+    "timestamp",
+    [b"20260315000000[+9:JST]", b"20260315200000[-5:EST]"],
+)
+def test_ofx_uses_statement_calendar_dates(adapter, tmp_path, timestamp):
+    raw = (
+        BANK_TEXT.replace(b"20260315120000", timestamp)
+        .replace(b"<DTSTART>20260301", b"<DTSTART>20260301000000[+9:JST]")
+        .replace(b"<DTEND>20260331", b"<DTEND>20260331235959[-5:EST]")
+    )
+    prepared = adapter.prepare_statement(
+        _write(tmp_path, raw), account_id=17, binding=BANK, complete_ofx=True
+    )
+    assert prepared.observations[0].fingerprint.posted_on == date(2026, 3, 15)
+    assert prepared.evidence.coverage_start == date(2026, 3, 1)
+    assert prepared.evidence.coverage_end == date(2026, 3, 31)
+
+
+@pytest.mark.parametrize(
     "text",
     [
         BANK_TEXT.replace(b"<DTSTART>20260301\n", b""),

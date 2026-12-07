@@ -56,7 +56,7 @@ def load_route(path: str | Path) -> ImportRoute:
         evidence = SourceAccount(**ofx)
         profile_path = data.get("csv_profile")
         profile = load_csv_profile(path.parent / profile_path) if profile_path else None
-        if not (ofx or profile):
+        if bool(ofx) == (profile is not None) or (complete and not ofx):
             raise ValueError
         if ofx and (
             not evidence.account_id

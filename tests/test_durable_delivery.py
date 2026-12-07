@@ -498,6 +498,19 @@ def test_evidence_mismatch_on_create_is_review_not_failed(engine, client, sure):
     assert len(sure.posts) == 1
 
 
+def test_existing_review_is_not_cleared_by_a_later_match(engine, client, sure):
+    canonical_id = make_canonical(engine)
+    sure.mutate_on_create = lambda entry: entry.update(amount_decimal="99.00")
+    deliver(engine, client, canonical_id)
+    sure.keyed(canonical_id)[0]["amount_decimal"] = "12.34"
+
+    (item,) = recover(engine, client, sure, **NOW_RECOVER).items
+
+    assert item.action == dl.RecoveryAction.REVIEW
+    assert item.reason == "review_required"
+    assert prov.get_delivery(engine, canonical_id).state == "ambiguous"
+
+
 def test_review_row_is_not_resent_when_the_lookup_misses(engine, client, sure):
     canonical_id = make_canonical(engine)
     sure.mutate_on_create = lambda entry: entry.update(amount_decimal="99.00")

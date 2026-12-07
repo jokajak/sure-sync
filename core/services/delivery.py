@@ -484,6 +484,10 @@ def _resolve(engine, client, row, lookup_kwargs):
     lookup = client.find_by_external_id(lookup_txn, row.external_id, **lookup_kwargs)
 
     if lookup.status == LOOKUP_FOUND:
+        if row.last_error_code == DeliveryErrorCode.REVIEW_REQUIRED:
+            return _item(row, RecoveryAction.REVIEW, "review_required")
+        if not _valid_remote_id(lookup.remote_id):
+            return _item(row, RecoveryAction.UNRESOLVED, "lookup_unknown")
         try:
             done = provenance.mark_delivered(
                 engine, row.id, attempt=row.attempts, remote_id=lookup.remote_id

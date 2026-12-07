@@ -100,8 +100,8 @@ if route_path:
         stats=stats,
         stats_path=stats_path,
     )
-    handler_options["allowed_suffixes"] = OFX_SUFFIXES | (
-        {".csv"} if route.csv_profile is not None else set()
+    handler_options["allowed_suffixes"] = (
+        {".csv"} if route.csv_profile is not None else OFX_SUFFIXES
     )
     maintenance = processor.recover
 else:

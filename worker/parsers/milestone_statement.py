@@ -14,6 +14,7 @@ from parsers.ofx_parser import OfxParser
 from parsers.parser import OFX_SUFFIXES
 
 from core.csv_profiles import CsvImportError, CsvProfile, parse_csv
+from core.money import AmountError, validate_sure_amount
 from core.services.account_resolver import (
     AccountBinding,
     AccountResolutionReason,
@@ -91,6 +92,12 @@ def _observation(
     description: str,
     stable_ref: str | None = None,
 ) -> Observation:
+    try:
+        amount = validate_sure_amount(amount)
+    except AmountError:
+        raise StatementPreparationError(
+            "Statement contains an amount Sure cannot store exactly."
+        ) from None
     # Preserve case and interior spacing: content fingerprints should not
     # erase distinctions between real transactions.
     return Observation(
@@ -167,7 +174,7 @@ def _ofx_rows(path: Path, binding: AccountBinding, account: str):
                 "Statement does not match the verified inbox account."
             )
         source_account = observed
-        row_interval = source["declared_start_on"], source["declared_end_on"]
+        row_interval = source["statement_start_on"], source["statement_end_on"]
         if observations and row_interval != interval:
             raise StatementPreparationError(
                 "Statement coverage evidence disagrees across rows."
@@ -199,7 +206,7 @@ def _ofx_rows(path: Path, binding: AccountBinding, account: str):
                 row_id,
                 account,
                 source["currency"],
-                source["posted_on"],
+                source["statement_posted_on"],
                 row["amount"],
                 name,
                 ref,
@@ -241,6 +248,8 @@ def prepare_statement(
         raise StatementPreparationError("Unsupported statement format.")
     if suffix == ".csv" and not isinstance(csv_profile, CsvProfile):
         raise StatementPreparationError("CSV requires an explicit inbox profile.")
+    if suffix in OFX_SUFFIXES and csv_profile is not None:
+        raise StatementPreparationError("A CSV route cannot import OFX or QFX.")
     raw = _read_statement(path)
     if suffix in OFX_SUFFIXES:
         tags = _STATEMENT.findall(raw)

@@ -19,7 +19,7 @@ FIXTURES = Path(__file__).parent / "fixtures" / "qfx"
 
 
 @pytest.fixture
-def pilot(tmp_path, monkeypatch):
+def pilot(tmp_path, monkeypatch, request):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv("DATA_PATH", str(tmp_path / "data"))
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "worker"))
@@ -49,11 +49,15 @@ def pilot(tmp_path, monkeypatch):
         'currency = "USD"\namount_column = "Amount"\ninvert_amount = true\n'
     )
     route_path = tmp_path / "route.toml"
-    route_path.write_text(
-        f'local_account_id = {account.id}\nsure_account_id = "{SURE_ACCOUNT}"\n'
-        'complete_ofx = true\ncsv_profile = "profile.toml"\n'
+    ofx_config = (
+        "complete_ofx = true\n"
         '[ofx]\naccount_kind = "bank"\naccount_type = "CHECKING"\n'
         'bank_id = "123456780"\naccount_id = "000001234"\n'
+    )
+    csv = getattr(request, "param", None) == "csv"
+    route_path.write_text(
+        f'local_account_id = {account.id}\nsure_account_id = "{SURE_ACCOUNT}"\n'
+        + ('csv_profile = "profile.toml"\n' if csv else ofx_config)
     )
     inbox = tmp_path / "inbox"
     inbox.mkdir()
@@ -71,7 +75,7 @@ def pilot(tmp_path, monkeypatch):
     watcher = OFXHandler(
         processor.process,
         inbox=inbox,
-        allowed_suffixes={".ofx", ".qfx", ".csv"},
+        allowed_suffixes={".csv"} if csv else {".ofx", ".qfx"},
         policy=StabilityPolicy(2, 0.002, 0.08),
     )
     try:
@@ -110,7 +114,7 @@ def totals(engine):
 
 def test_preview_replay_overlap_and_lost_response(pilot, capsys):
     inbox, remote, engine, watcher, preview, route, stats = pilot
-    first = statement(2)
+    first = statement(2).replace(b"20260315120000", b"20260315000000[+9:JST]")
     pending = inbox / "start.qfx"
     pending.write_bytes(first)
     assert preview(["--route", str(route), str(pending)]) == 0
@@ -130,6 +134,7 @@ def test_preview_replay_overlap_and_lost_response(pilot, capsys):
     assert totals(engine) == (1, 2, 2)
     assert len(remote.posts) == 2
     assert {post["amount"] for post in remote.posts} == {"5.00"}
+    assert {post["date"] for post in remote.posts} == {"2026-03-15"}
     assert len({post["external_id"] for post in remote.posts}) == 2
     with Session(engine) as session:
         assert {row.state for row in session.exec(select(Delivery)).all()} == {
@@ -149,15 +154,57 @@ def test_preview_replay_overlap_and_lost_response(pilot, capsys):
     assert stats.metrics.success == 4
 
 
-def test_csv_sign_and_unknown_ofx_account(pilot):
+def test_unknown_ofx_account_is_not_imported(pilot):
     inbox, remote, engine, watcher, _, _, stats = pilot
     unknown = statement(1).replace(b"000001234", b"999999999")
     stage(inbox, watcher, "wrong.qfx", unknown)
+    assert totals(engine) == (0, 0, 0) and not remote.posts
+    assert stats.metrics.failed == 1
+
+
+@pytest.mark.parametrize("pilot", ["csv"], indirect=True)
+def test_csv_sign_and_precision_guard(pilot):
+    inbox, remote, engine, watcher, _, _, stats = pilot
+    stage(
+        inbox, watcher, "bad.csv", b"Date,Memo,Amount\n2026-04-01,Deposit,0.123456789\n"
+    )
     assert totals(engine) == (0, 0, 0) and not remote.posts
     stage(inbox, watcher, "owned.csv", b"Date,Memo,Amount\n2026-04-01,Deposit,-3.25\n")
     assert totals(engine) == (1, 1, 1)
     assert len(remote.posts) == 1 and remote.posts[0]["nature"] == "income"
     assert stats.metrics.failed == 1 and stats.metrics.success == 1
+
+
+def test_overprecise_ofx_rejected_before_any_provenance_or_post(pilot):
+    inbox, remote, engine, watcher, _, _, _ = pilot
+    bad = statement(3).replace(b"-5.00", b"-5.00001", 1)
+    stage(inbox, watcher, "invalid.qfx", bad)
+    assert totals(engine) == (0, 0, 0)
+    assert not remote.posts
+
+
+def test_connection_failure_stops_file_then_exact_replay_resumes(pilot, monkeypatch):
+    from processors import milestone_processor
+
+    original = milestone_processor.deliver_canonical
+
+    def without_wait(*args, **kwargs):
+        return original(*args, **kwargs, sleep=lambda _: None)
+
+    monkeypatch.setattr(milestone_processor, "deliver_canonical", without_wait)
+    inbox, remote, engine, watcher, _, _, stats = pilot
+    original_bytes = statement(3)
+    remote.faults = ["connect"] * 3
+    stage(inbox, watcher, "outage.qfx", original_bytes)
+    assert len(remote.posts) == 3  # retry budget for just the first canonical
+    assert len({post["external_id"] for post in remote.posts}) == 1
+    assert totals(engine) == (1, 3, 1)
+    assert stats.last_error == "sure_api_error:connection"
+
+    stage(inbox, watcher, "replay.qfx", original_bytes)
+    assert totals(engine) == (1, 3, 3)
+    assert len(remote.posts) == 6
+    assert stats.metrics.success == 1
 
 
 def test_unknown_remote_outcome_keeps_file_for_review(pilot):
