@@ -269,19 +269,22 @@ amount, account, `external_id`, response bodies and URLs go to
 
 `core/services/delivery.py` delivers one canonical transaction
 (`canonical_transaction`, #5) and records every step in the `delivery` table,
-so a crash or an unknown outcome never leads to a blind re-send. It is not
-wired into the worker, web or CLI yet.
+so a crash or an unknown outcome never leads to a re-send. It is not wired
+into the worker, web or CLI yet.
 
 ### `deliver_canonical(engine, client, canonical_id, sure_account_id, *, text)`
 
 1. **Payload.** Date, signed amount and currency come from the canonical row.
    Its amount is signed as in the statement (positive = money into the
    account, like OFX `TRNAMT`), so it is sent as an absolute amount plus a
-   nature, exactly like `Transaction.from_ofx_data`. The canonical row stores
-   only a normalized `description_key`, never the payee, so the display text
-   (`DeliveryText(name, description=None, notes=None)`) must be passed by the
-   caller. A blank name, an amount Sure cannot store, a blank Sure account or
-   an unknown canonical raises `DeliveryInputError`/`ProvenanceError` before
+   nature, exactly like `Transaction.from_ofx_data`. Every source must use
+   that convention: a CSV adapter whose export signs amounts the other way
+   (or uses separate debit/credit columns) must normalize them before
+   planning, so a positive canonical amount is always an inflow. The
+   canonical row stores only a normalized `description_key`, never the
+   payee, so the display text (`DeliveryText(name, description=None,
+   notes=None)`) must be passed by the caller. A blank name, an amount Sure
+   cannot store, a blank Sure account or an unknown canonical raises `DeliveryInputError`/`ProvenanceError` before
    anything is written or sent. The name is not part of the evidence check.
 2. **Capability.** `supports_idempotency()` (a read-only GET). If support is
    not confirmed the result is `refused`: no delivery row is written and
@@ -314,17 +317,17 @@ below), nothing is overwritten and the outcome reports the row as found with
 The result is a `DeliveryOutcome` (status, stored state, attempt, remote id,
 the client's safe state as `code`, number of POSTs).
 
-### `recover_deliveries(engine, client, *, stale_after=5 min)`
+### `recover_deliveries(engine, client, *, stale_after=5 min, window_days=None)`
 
-Recovery reads Sure first, with `TransactionsClient.find_by_external_id`.
-That lookup never POSTs. Sure's list endpoint has no `external_id` filter,
-so it lists the Sure account between the canonical date ± `window_days`
-(default 7), with no name, amount or type filter, and keeps the rows whose
-`external_id` and `source` are exactly ours. It returns `found` (one row,
-matching account, date, currency and signed amount), `mismatch` (one row that
-differs, or more than one: `duplicate`), `absent`, or `unknown` (an error, a
-non-200, a malformed body, rows without the `external_id`/`source` keys, or
-more than 50 pages).
+Recovery is **read-only towards Sure**: it never POSTs, whatever the lookup
+says. It reads with `TransactionsClient.find_by_external_id`. Sure's list
+endpoint has no `external_id` filter, so it lists the Sure account between
+the canonical date ± `window_days` (default 7), with no name, amount or type
+filter, and keeps the rows whose `external_id` and `source` are exactly
+ours. It returns `found` (one row, matching account, date, currency and
+signed amount), `mismatch` (one row that differs, or more than one:
+`duplicate`), `absent`, or `unknown` (an error, a non-200, a malformed body,
+rows without the `external_id`/`source` keys, or more than 50 pages).
 
 Rows not updated for `stale_after` (so no running delivery owns them):
 
@@ -333,27 +336,36 @@ Rows not updated for `stale_after` (so no running delivery owns them):
 - **`ambiguous`**:
   - `found` -> `succeeded` with that remote id. A rename in Sure does not
     matter: the match is by key and creation-time fields.
-  - `mismatch` -> left `ambiguous` (review). Never failed, never re-sent.
-  - `unknown` or `absent` -> left `ambiguous`.
-  - A stored `review_required` row remains in review even if the lookup later
-    shows matching evidence; it needs an operator.
-- **`failed` with `remote_not_found`**: the older state reflects a lookup
-  miss, not proof of no write. It is reported for operator review and cannot
-  be re-sent through `deliver_canonical`. Other failures provably made no
-  write and may be retried through the normal path.
+  - `mismatch` -> left `ambiguous`, action `review` (`evidence_mismatch`).
+  - `absent` -> left `ambiguous`, action `review` (`absent_unconfirmed`,
+    or `review_required` if an earlier answer already needed review).
+  - `unknown` -> left `ambiguous`, action `unresolved` (`lookup_unknown`).
 
-A lookup miss is **not** proof that nothing was written. The entry may be
-outside the window or not visible yet. A server can expose the expected
-fields on reads but still write an unkeyed entry. Recovery never sends
-another POST or silently switches to legacy delivery in any of these cases.
+Why an absent entry is never re-sent: a lookup miss is **not** proof that
+nothing was written. After a lost response a server may have created the
+entry without storing the key, while the capability probe still sees a
+well-formed list; or the entry may sit outside the date window (a person
+moved it), or a write may still be landing. Another POST could then create
+a duplicate. Only a positive match settles a row automatically; everything
+else is kept `ambiguous` for an operator.
+
+Only definite no-write failures are retried. Those rows are `failed`
+(see the table above); recovery leaves them alone and the caller retries
+them by calling `deliver_canonical` again (`failed -> pending`, attempt + 1).
+`begin_delivery` refuses `pending`, `ambiguous` and `succeeded` rows with
+`IllegalDeliveryTransition`, so an ambiguous row can never be re-posted
+through `deliver_canonical` either.
 
 The result is a `RecoveryReport` of `RecoveryItem`s (action `delivered`,
-`review`, `unresolved` or `skipped`, a fixed-word reason, the
-remote id, and mismatched fields). Default
-log lines carry only labels and codes (`delivery.deliver status=ambiguous
+`review`, `unresolved` or `skipped`, a fixed-word reason, the remote id,
+mismatched fields, and for `delivered` the resulting `DeliveryOutcome`).
+Default log lines carry only labels and codes (`delivery.deliver status=ambiguous
 attempt=1 posts=1`, `delivery.recover item action=delivered reason=found`,
 `txn.lookup absent`). Canonical UUIDs, Sure ids, accounts, amounts and text
 go to `log_sensitive()` only.
 
-A date edit beyond `window_days` can cause a lookup miss. Rows left
-`unresolved` or in `review` need an operator; there is no UI for that yet.
+Residual risks: a person editing an entry's date by more than `window_days`
+makes the lookup miss it, so the row stays `ambiguous` for review instead of
+being confirmed. Rows that stay `unresolved` or `review` need an operator,
+who must check Sure (including entries without our key) before deciding.
+There is no UI for that yet.

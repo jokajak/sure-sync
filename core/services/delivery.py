@@ -26,11 +26,25 @@ delivery") for the full rules; in short:
        row ``ambiguous`` (and is re-raised).
 
 ``recover_deliveries``
-    Reconciles stale pending or ambiguous deliveries by read-only lookup.
-    A positively matched remote entry can be recorded as succeeded. A miss,
-    an error, or conflicting evidence cannot establish that an earlier POST
-    did not write, and never triggers another POST. A field-shape capability
-    probe cannot change that conclusion.
+    Resolves rows a crash or an unknown outcome left behind. It is read-only
+    towards Sure: it looks entries up (``find_by_external_id``, a GET) and
+    never POSTs, whatever the lookup says.
+
+    * ``pending`` older than ``stale_after`` -> ``ambiguous`` (the request may
+      have been sent), then resolved like any ambiguous row;
+    * ``ambiguous`` older than ``stale_after``: found with matching evidence ->
+      ``succeeded``; anything else stays ``ambiguous`` -- found with different
+      evidence or more than one keyed entry (review), absent (review: not
+      confirmed), lookup failed (unresolved).
+
+    A lookup miss is not proof that nothing was written. After a lost
+    response a server may have created the entry without the key, or the
+    entry may sit outside the date window; a second POST could then
+    duplicate it. So an absent entry is surfaced for an operator, never
+    re-sent. Only a definite no-write failure (stored ``failed``) is retried,
+    and only by calling ``deliver_canonical`` again; ``begin_delivery``
+    refuses ``pending``, ``ambiguous`` and ``succeeded`` rows, so an
+    ambiguous row can never be re-posted through it.
 
 Default log lines carry fixed labels and codes only; the canonical UUID,
 Sure ids, amounts and text go to ``log_sensitive``.
@@ -100,7 +114,8 @@ class DeliveryStatus(StrEnum):
     DELIVERED = "delivered"
     # Stored ``failed``: Sure provably wrote nothing. A later run may re-send.
     FAILED = "failed"
-    # Stored ``ambiguous``: may have been written. Run recover_deliveries.
+    # Stored ``ambiguous``: may have been written. recover_deliveries may
+    # confirm it; otherwise an operator decides. Never re-sent automatically.
     AMBIGUOUS = "ambiguous"
     # Stored ``ambiguous`` + ``review_required``: a person must decide.
     REVIEW = "review"
@@ -131,9 +146,10 @@ class DeliveryOutcome:
 class RecoveryAction(StrEnum):
     # The lookup found our entry with matching evidence: now ``succeeded``.
     DELIVERED = "delivered"
-    # Found with different evidence, or marked review_required: left ambiguous.
+    # Left ambiguous for an operator: found with different evidence, more
+    # than one keyed entry, or absent (a miss does not prove no write).
     REVIEW = "review"
-    # Left as is (lookup could not confirm a match).
+    # Left ambiguous: the lookup could not answer (or the row is unusable).
     UNRESOLVED = "unresolved"
     # Not touched: too recent, or changed by another worker meanwhile.
     SKIPPED = "skipped"
@@ -144,7 +160,7 @@ class RecoveryItem:
     canonical_id: str
     delivery_id: int
     action: RecoveryAction
-    # Fixed word saying why (e.g. ``lookup_unknown``, ``no_text``).
+    # Fixed word saying why (e.g. ``lookup_unknown``, ``absent_unconfirmed``).
     reason: str
     remote_id: str | None = None
     mismatched_fields: tuple[str, ...] = ()
@@ -314,7 +330,7 @@ def deliver_canonical(
     backoff=1.0,
     sleep=None,
 ) -> DeliveryOutcome:
-    """Start one canonical delivery, retrying only proven no-write failures.
+    """Start a canonical delivery, retrying only proven no-write failures.
 
     ``client`` is a ``TransactionsClient`` (or anything with
     ``supports_idempotency`` and ``deliver_with_retry``). Raises
@@ -343,7 +359,7 @@ def deliver_canonical(
         and existing.state == DeliveryState.FAILED
         and existing.last_error_code == DeliveryErrorCode.REMOTE_NOT_FOUND
     ):
-        # A legacy lookup miss never established that the write did not happen.
+        # A legacy lookup miss did not establish that the write was absent.
         raise IllegalDeliveryTransition("delivery requires reconciliation")
 
     # The intent is durable before the POST: a crash from here on leaves a
@@ -401,9 +417,9 @@ def recover_deliveries(
 ) -> RecoveryReport:
     """Resolve ``pending``/``ambiguous`` deliveries by looking them up in Sure.
 
-    Recovery never sends a POST. ``now`` (naive UTC) and ``stale_after``
-    leave recent rows alone; neither proves an older attempt did not write.
-    Pass ``sure_account_id`` to scope recovery to a single Sure account.
+    Read-only towards Sure: never POSTs. ``now`` (naive UTC) and
+    ``stale_after`` decide which rows are old enough to belong to no running
+    delivery. Pass ``sure_account_id`` to scope recovery to one Sure account.
     """
     if sure_account_id is not None and (
         not isinstance(sure_account_id, str) or not sure_account_id.strip()
@@ -439,14 +455,6 @@ def recover_deliveries(
             continue
         items.append(_resolve(engine, client, row, lookup_kwargs))
 
-    for row in provenance.deliveries_in_state(engine, DeliveryState.FAILED):
-        if sure_account_id is not None and row.sure_account_id != sure_account_id:
-            continue
-        if row.id in seen or row.last_error_code != DeliveryErrorCode.REMOTE_NOT_FOUND:
-            continue
-        # An older lookup miss is not proof of no write either.
-        items.append(_item(row, RecoveryAction.REVIEW, "legacy_lookup_miss"))
-
     report = RecoveryReport(items=tuple(items))
     log(
         "delivery.recover " + " ".join(f"{a}={report.count(a)}" for a in RecoveryAction)
@@ -467,7 +475,7 @@ def _item(row: Delivery, action: RecoveryAction, reason: str, **kw) -> RecoveryI
 
 
 def _resolve(engine, client, row, lookup_kwargs):
-    """Resolve one ``ambiguous`` row (see the module docstring)."""
+    """Resolve one ``ambiguous`` row by lookup only (never a POST)."""
     canonical = _canonical(engine, row.canonical_id)
     try:
         lookup_txn = _transaction(canonical, row.sure_account_id, None)
@@ -476,10 +484,6 @@ def _resolve(engine, client, row, lookup_kwargs):
     lookup = client.find_by_external_id(lookup_txn, row.external_id, **lookup_kwargs)
 
     if lookup.status == LOOKUP_FOUND:
-        if row.last_error_code == DeliveryErrorCode.REVIEW_REQUIRED:
-            return _item(row, RecoveryAction.REVIEW, "review_required")
-        if not _valid_remote_id(lookup.remote_id):
-            return _item(row, RecoveryAction.UNRESOLVED, "lookup_unknown")
         try:
             done = provenance.mark_delivered(
                 engine, row.id, attempt=row.attempts, remote_id=lookup.remote_id
@@ -494,8 +498,8 @@ def _resolve(engine, client, row, lookup_kwargs):
             delivery=_outcome(done),
         )
     if lookup.status == LOOKUP_MISMATCH:
-        # Our key, but not our transaction (edited in Sure, or a reused key):
-        # never delivered, never re-sent.
+        # Our key, but not our transaction (edited in Sure, a reused key, or
+        # more than one keyed entry): left ambiguous for an operator.
         return _item(
             row,
             RecoveryAction.REVIEW,
@@ -503,11 +507,13 @@ def _resolve(engine, client, row, lookup_kwargs):
             remote_id=lookup.remote_id,
             mismatched_fields=lookup.mismatched_fields,
         )
+    if lookup.status != LOOKUP_ABSENT:
+        return _item(row, RecoveryAction.UNRESOLVED, "lookup_unknown")
     if row.last_error_code == DeliveryErrorCode.REVIEW_REQUIRED:
         return _item(row, RecoveryAction.REVIEW, "review_required")
-    if lookup.status == LOOKUP_ABSENT:
-        return _item(row, RecoveryAction.UNRESOLVED, "lookup_absent")
-    return _item(row, RecoveryAction.UNRESOLVED, "lookup_unknown")
+    # A miss does not prove that nothing was written (an unkeyed entry after
+    # a lost response, or one outside the date window): never re-sent.
+    return _item(row, RecoveryAction.REVIEW, "absent_unconfirmed")
 
 
 __all__ = [
