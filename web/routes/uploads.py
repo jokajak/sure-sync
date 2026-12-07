@@ -1,9 +1,10 @@
-"""Authenticated browser intake for the existing, single-route import pilot."""
+"""Opt-in browser intake for the existing, single-route import pilot."""
 
 import hmac
 import json
 import os
 import re
+import secrets
 import time
 from contextlib import suppress
 from dataclasses import asdict
@@ -27,21 +28,31 @@ router = APIRouter(prefix="/api/statement-upload")
 TOKEN = re.compile(r"[0-9a-f]{32}\.(csv|ofx|qfx)")
 PROOF = re.compile(r"[0-9a-f]{64}")
 PREVIEW_SECONDS = 15 * 60
+# Never sign previews with a known/empty password when dashboard auth is off.
+# A process restart invalidates outstanding unauthenticated previews.
+_UNAUTHENTICATED_PREVIEW_KEY = secrets.token_bytes(32)
 
 
 def uploads_enabled():
+    mode = auth_mode()
     return (
         os.getenv("SURE_SYNC_BROWSER_UPLOADS") == "true"
         and bool(os.getenv("SURE_SYNC_IMPORT_ROUTE"))
-        and auth_mode() == "enabled"
+        and (
+            mode == "enabled"
+            or (
+                mode == "disabled"
+                and os.getenv("SURE_SYNC_ALLOW_UNAUTHENTICATED_UPLOADS") == "true"
+            )
+        )
     )
 
 
 def _check_request(request, operation):
     if not uploads_enabled():
         raise HTTPException(404, "Browser uploads are not enabled.")
-    # No cross-origin allowance: a site cannot send this custom header with
-    # browser credentials without a successful CORS preflight.
+    # No cross-origin allowance: a site cannot send this custom header
+    # without a successful CORS preflight, even when dashboard auth is off.
     if request.headers.get("X-Sure-Sync-Upload") != operation or request.headers.get(
         "Sec-Fetch-Site"
     ) not in (None, "same-origin"):
@@ -91,7 +102,8 @@ def _preview(path):
         sort_keys=True,
     ).encode()
     _, password = get_dashboard_credentials()
-    proof = hmac.digest(password.encode(), signature, "sha256").hex()
+    key = password.encode() if password is not None else _UNAUTHENTICATED_PREVIEW_KEY
+    proof = hmac.digest(key, signature, "sha256").hex()
     return result, route_prefix, proof, account_name
 
 

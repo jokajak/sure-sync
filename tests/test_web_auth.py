@@ -121,6 +121,36 @@ def test_upload_page_requires_opt_in_and_auth(client, creds, monkeypatch):
     assert "https://" not in result.text
 
 
+def test_private_network_uploads_require_explicit_opt_out(client, monkeypatch):
+    monkeypatch.setenv("SURE_SYNC_BROWSER_UPLOADS", "true")
+    monkeypatch.setenv("SURE_SYNC_IMPORT_ROUTE", "/app/data/route.toml")
+    monkeypatch.delenv("DASHBOARD_USERNAME", raising=False)
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+    monkeypatch.delenv("SURE_SYNC_ALLOW_UNAUTHENTICATED_UPLOADS", raising=False)
+    assert client.get("/upload").status_code == 404
+    monkeypatch.setenv("SURE_SYNC_ALLOW_UNAUTHENTICATED_UPLOADS", "false")
+    assert client.get("/upload").status_code == 404
+    monkeypatch.setenv("SURE_SYNC_ALLOW_UNAUTHENTICATED_UPLOADS", "true")
+    assert client.get("/upload").status_code == 200
+    monkeypatch.delenv("SURE_SYNC_BROWSER_UPLOADS")
+    assert client.get("/upload").status_code == 404
+    monkeypatch.setenv("SURE_SYNC_BROWSER_UPLOADS", "true")
+    monkeypatch.delenv("SURE_SYNC_IMPORT_ROUTE")
+    assert client.get("/upload").status_code == 404
+
+
+def test_private_network_opt_out_does_not_override_dashboard_auth(
+    client, creds, monkeypatch
+):
+    monkeypatch.setenv("SURE_SYNC_BROWSER_UPLOADS", "true")
+    monkeypatch.setenv("SURE_SYNC_IMPORT_ROUTE", "/app/data/route.toml")
+    monkeypatch.setenv("SURE_SYNC_ALLOW_UNAUTHENTICATED_UPLOADS", "true")
+    assert client.get("/upload").status_code == 401
+    assert client.get("/upload", headers=_basic(*creds)).status_code == 200
+    monkeypatch.delenv("DASHBOARD_PASSWORD")
+    assert client.get("/upload").status_code == 503
+
+
 def test_account_picker_labels_include_sure_institution(client, creds, monkeypatch):
     import json
     import re
