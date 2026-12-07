@@ -6,9 +6,10 @@ processor for that worker's `CONSUME_PATH`; other accounts' statements are not
 imported. With no `SURE_SYNC_IMPORT_ROUTE`,
 the existing OFX/QFX worker is unchanged. Do not point the pilot at a Sure
 account previously imported through the legacy worker: old uploads have no
-comparable durable import history. Start with a disposable database and Sure
-account. Check duplicates, account mapping, and signed amounts before any
-real use.
+comparable durable import history. Use the read-only preview to check the
+account and counts before submitting the first file. Verify the amount sign
+convention against the source export. The
+automated tests use synthetic statements and a fake Sure API.
 
 1. Create the existing local account mapping and note its database ID and
    Sure account ID. Write a private route file outside the inbox. Copy the
@@ -16,7 +17,7 @@ real use.
 
    ```toml
    local_account_id = 1
-   sure_account_id = "replace-with-disposable-sure-account-id"
+   sure_account_id = "replace-with-sure-account-id"
    complete_ofx = false
 
    [ofx]
@@ -44,7 +45,7 @@ real use.
    routing is rejected without sending anything.
 
 2. From the checkout (or `/app` in the worker image), with `DATA_PATH` or
-   `DATABASE_URL` pointing at the initialized test database, run:
+   `DATABASE_URL` pointing at the initialized local database, run:
 
    ```sh
    PYTHONPATH=. python worker/preview_import.py --route /path/route.toml /staging/test.qfx
@@ -71,3 +72,31 @@ remain there even if a later lookup confirms a delivery. If the worker reports
 `sure_api_error:connection`, re-drop that exact file when Sure is reachable;
 confirmed rows are skipped and the unsent rows can continue. Do not manually reset
 an ambiguous delivery until you have checked Sure.
+
+## Upload from the dashboard instead of a file share
+
+For the same single-account pilot, enable `SURE_SYNC_BROWSER_UPLOADS=true`
+on the **dashboard**. Both containers must use the same private
+`SURE_SYNC_IMPORT_ROUTE` (and CSV profile if applicable), database and
+`CONSUME_PATH` volume. Run both as the same user and update both together
+when the route changes. If the worker has a different route (or no pilot
+route), it leaves the browser upload untouched rather than importing it
+under the wrong account. The volume is server-side only; no laptop mount is
+needed. In the development Compose file, mount your private configuration
+from the host, e.g. store it in `DATA_PATH` and point both containers at
+`/app/data/route.toml`.
+
+Set both `DASHBOARD_USERNAME` and `DASHBOARD_PASSWORD` and use HTTPS for
+network access. Without both credentials, the browser upload routes stay
+disabled. The upload page uses only local assets and never sends the
+original filename to the server.
+
+Choose **Upload statement**, select one file (16 MiB maximum), review the
+mapped account and counts, then choose **Submit for import**. Preview never
+writes transactions or calls Sure. The server stages the bytes in a private
+directory, confirms the preview still matches and moves the same file into
+the worker's inbox. The confirmation expires after 15 minutes; abandoned
+files are removed on the next upload. Queued means accepted by the worker's
+inbox, not imported to Sure. The existing dashboard's processing stats and
+the worker's archive/review handling still apply. Preview remains advisory:
+the worker reconciles against current history when it processes the file.

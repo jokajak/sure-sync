@@ -34,6 +34,7 @@ services:
       - .env
     environment:
       - DATA_PATH=/app/data
+      - CONSUME_PATH=/app/consume
     ports:
       # Bound to localhost only. To expose on your LAN deliberately, set
       # DASHBOARD_USERNAME/DASHBOARD_PASSWORD in .env and change this to
@@ -41,6 +42,7 @@ services:
       - "127.0.0.1:9000:8000"
     volumes:
       - "${DATA_PATH}:/app/data"
+      - "${CONSUME_PATH}:/app/consume"
     restart: unless-stopped
     depends_on:
       - worker

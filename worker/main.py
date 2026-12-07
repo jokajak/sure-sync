@@ -82,9 +82,10 @@ route_path = os.getenv("SURE_SYNC_IMPORT_ROUTE")
 handler_options = {}
 maintenance = None
 if route_path:
-    from milestone_route import load_route
     from parsers.parser import OFX_SUFFIXES
     from processors.milestone_processor import MilestoneProcessor, verify_route
+
+    from worker.milestone_route import browser_route_prefix, load_route
 
     route = load_route(route_path)
     engine = get_engine()
@@ -103,6 +104,7 @@ if route_path:
     handler_options["allowed_suffixes"] = (
         {".csv"} if route.csv_profile is not None else OFX_SUFFIXES
     )
+    handler_options["browser_prefix"] = browser_route_prefix(route)
     maintenance = processor.recover
 else:
     processor = OFXProcessor(

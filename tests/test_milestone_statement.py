@@ -229,7 +229,7 @@ def test_symlink_and_oversized_file_are_not_opened_as_statements(
         adapter.StatementPreparationError, match="read the statement safely"
     ):
         adapter.prepare_statement(link, account_id=17, binding=BANK)
-    monkeypatch.setattr(adapter, "_MAX_BYTES", 4)
+    monkeypatch.setattr(adapter, "MAX_STATEMENT_BYTES", 4)
     with pytest.raises(adapter.StatementPreparationError, match="size limit"):
         adapter.prepare_statement(oversized, account_id=17, binding=BANK)
 

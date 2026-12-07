@@ -1,6 +1,6 @@
 from os.path import splitext
 
-from parsers.ofx_parser import OfxParser
+from worker.parsers.ofx_parser import OfxParser
 
 OFX_SUFFIXES = frozenset({".ofx", ".qfx"})
 

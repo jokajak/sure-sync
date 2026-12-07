@@ -3,7 +3,8 @@ from codecs import BOM_UTF8, lookup
 from io import BytesIO
 
 from ofxparse import OfxParserException
-from parsers.ofx_source import (
+
+from worker.parsers.ofx_source import (
     OfxStatementReader,
     flag_duplicate_references,
     source_metadata,

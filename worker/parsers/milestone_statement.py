@@ -9,9 +9,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ofxparse import OfxParserException
-from parsers.ofx_account import AccountEvidenceStatus
-from parsers.ofx_parser import OfxParser
-from parsers.parser import OFX_SUFFIXES
 
 from core.csv_profiles import CsvImportError, CsvProfile, parse_csv
 from core.money import AmountError, validate_sure_amount
@@ -24,8 +21,11 @@ from core.services.account_resolver import (
 from core.services.local_reconciliation import ImportEvidence
 from core.services.provenance import account_key, sha256_bytes
 from core.services.reconciliation import Fingerprint, Observation
+from worker.parsers.ofx_account import AccountEvidenceStatus
+from worker.parsers.ofx_parser import OfxParser
+from worker.parsers.parser import OFX_SUFFIXES
 
-_MAX_BYTES = 16 * 1024 * 1024
+MAX_STATEMENT_BYTES = 16 * 1024 * 1024
 _CURRENCY = re.compile(r"[A-Z]{3}")
 # The reader flattens rows and cannot expose a second empty statement. The
 # supported file encodings are ASCII-compatible; conservatively count statement
@@ -63,12 +63,12 @@ def _read_statement(path: Path) -> bytes:
             start = os.fstat(source.fileno())
             if not stat.S_ISREG(start.st_mode):
                 raise StatementPreparationError("Statement is not a regular file.")
-            if not 0 < start.st_size <= _MAX_BYTES:
+            if not 0 < start.st_size <= MAX_STATEMENT_BYTES:
                 raise StatementPreparationError(
                     "Statement is empty or exceeds the size limit."
                 )
-            content = source.read(_MAX_BYTES + 1)
-            if len(content) > _MAX_BYTES:
+            content = source.read(MAX_STATEMENT_BYTES + 1)
+            if len(content) > MAX_STATEMENT_BYTES:
                 raise StatementPreparationError("Statement exceeds the size limit.")
             if (
                 len(content) != start.st_size
