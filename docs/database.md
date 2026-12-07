@@ -244,10 +244,11 @@ have been sent. Recover by marking it `ambiguous` and resolving it with a
 lookup, never by posting again blindly.
 
 `mark_ambiguous` takes an optional fixed code. `core.services.delivery` uses
-`review_required` for a Sure answer that did not match the request, and that
-code stops automatic re-sends. Without a code, it clears any code left by an
-earlier failed attempt. `core.services.delivery` (`deliver_canonical`,
-`recover_deliveries`) drives this state machine against Sure; see
+`review_required` for a Sure answer that did not match the request. Recovery
+never re-sends an `ambiguous` row (it only confirms one by lookup), and
+`begin_delivery` refuses it, so only `failed` rows are retried. Without a
+code, it clears any code left by an earlier failed attempt.
+`core.services.delivery` (`deliver_canonical`, `recover_deliveries`) drives this state machine against Sure; see
 [Durable delivery](sure-delivery.md#durable-delivery). Two codes were added
 for it, `idempotency_unsupported` and `review_required`. `last_error_code`
 is a plain `String(32)` with no check constraint, so this needs no migration.

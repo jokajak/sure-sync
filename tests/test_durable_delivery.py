@@ -144,8 +144,9 @@ class FakeSure:
     """Sure's keyed create and list endpoints, in memory.
 
     ``faults`` is a queue of POST behaviours: ``"timeout_after_write"``
-    (Sure commits, the client times out), ``"500"``, ``"422"``, or
-    ``"connect"`` (never reaches Sure). ``hide_on_list`` hides keyed entries
+    (Sure commits, the client times out), ``"timeout_after_unkeyed_write"``
+    (Sure commits the entry *without* the key, the client times out),
+    ``"500"``, ``"422"``, or ``"connect"`` (never reaches Sure). ``hide_on_list`` hides keyed entries
     from that many list calls (an entry moved outside the window).
     """
 
@@ -247,6 +248,9 @@ class FakeSure:
         if fault == "422":
             return FakeResponse(422, {"error": "validation_failed"})
 
+        if fault == "timeout_after_unkeyed_write":
+            self._insert(params, None, None)
+            raise requests.ReadTimeout("read timed out")
         external_id = None if self.old_server else params.get("external_id")
         source = None if self.old_server else params.get("source")
         existing = [
@@ -288,8 +292,12 @@ def deliver(engine, client, canonical_id, **kwargs):
     return dl.deliver_canonical(engine, client, canonical_id, SURE_ACCOUNT, **kwargs)
 
 
-def text_for(_canonical_id):
-    return TEXT
+def recover(engine, client, sure, **kwargs):
+    """``recover_deliveries``, asserting that it sent no POST."""
+    before = len(sure.posts)
+    report = dl.recover_deliveries(engine, client, **kwargs)
+    assert len(sure.posts) == before, "recovery must never POST"
+    return report
 
 
 # ------------------------------------------------------------------ deliver
@@ -373,7 +381,7 @@ def test_timeout_after_commit_is_ambiguous_then_recovered(engine, client, sure):
     assert outcome.state == DeliveryState.AMBIGUOUS
     assert prov.get_delivery(engine, canonical_id).state == "ambiguous"
 
-    report = dl.recover_deliveries(engine, client, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
     assert [i.action for i in report.items] == [dl.RecoveryAction.DELIVERED]
     row = prov.get_delivery(engine, canonical_id)
@@ -445,7 +453,7 @@ def test_delivered_row_is_never_sent_again(engine, client, sure):
     deliver(engine, client, canonical_id)
     with pytest.raises(prov.IllegalDeliveryTransition):
         deliver(engine, client, canonical_id)
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
     assert report.items == ()
     assert len(sure.posts) == 1
 
@@ -481,7 +489,7 @@ def test_evidence_mismatch_on_create_is_review_not_failed(engine, client, sure):
     assert row.last_error_code == DeliveryErrorCode.REVIEW_REQUIRED
 
     # Recovery finds the entry but it does not match: still review.
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
     assert [(i.action, i.reason) for i in report.items] == [
         (dl.RecoveryAction.REVIEW, "evidence_mismatch")
     ]
@@ -496,7 +504,7 @@ def test_review_row_is_not_resent_when_the_lookup_misses(engine, client, sure):
     deliver(engine, client, canonical_id)
     sure.hide_on_list = 1
 
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
     assert [(i.action, i.reason) for i in report.items] == [
         (dl.RecoveryAction.REVIEW, "review_required")
@@ -515,7 +523,7 @@ def test_echo_mismatch_is_review_and_never_resent(engine, client, sure):
     # A fresh client (new process) probes "supported" again; the stored
     # review marker still prevents a re-send that could duplicate the entry.
     fresh = TransactionsClient(sure, sleep=lambda _s: None)
-    report = dl.recover_deliveries(engine, fresh, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, fresh, sure, **NOW_RECOVER)
     assert [i.action for i in report.items] == [dl.RecoveryAction.REVIEW]
     assert len(sure.posts) == 1
 
@@ -526,54 +534,60 @@ def test_remote_rename_still_matches_by_external_id(engine, client, sure):
     deliver(engine, client, canonical_id)
     sure.keyed(canonical_id)[0]["name"] = "Renamed in Sure"
 
-    report = dl.recover_deliveries(engine, client, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
     assert [i.action for i in report.items] == [dl.RecoveryAction.DELIVERED]
     assert prov.get_delivery(engine, canonical_id).state == "succeeded"
     assert len(sure.posts) == 1
 
 
-def test_remote_rename_with_lookup_miss_resends_and_gets_existing(engine, client, sure):
+def test_date_window_miss_is_review_and_not_resent(engine, client, sure):
     canonical_id = make_canonical(engine)
     sure.faults = ["timeout_after_write"]
     deliver(engine, client, canonical_id)
     sure.keyed(canonical_id)[0]["name"] = "Renamed in Sure"
     sure.hide_on_list = 1  # e.g. moved outside the lookup window
 
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
-    (item,) = report.items
-    assert item.action == dl.RecoveryAction.REDELIVERED
-    assert item.delivery.status == dl.DeliveryStatus.DELIVERED
-    assert item.delivery.code == "existing"
-    assert len(sure.posts) == 2
-    assert len(sure.keyed(canonical_id)) == 1  # Sure's key lookup deduplicated
+    assert [(i.action, i.reason) for i in report.items] == [
+        (dl.RecoveryAction.REVIEW, "absent_unconfirmed")
+    ]
+    assert len(sure.posts) == 1
+    assert len(sure.keyed(canonical_id)) == 1
     row = prov.get_delivery(engine, canonical_id)
-    assert (row.state, row.attempts) == ("succeeded", 2)
+    assert (row.state, row.attempts) == ("ambiguous", 1)
+
+    # Once the lookup sees the entry again, it is confirmed by lookup.
+    again = recover(engine, client, sure, **NOW_RECOVER)
+    assert [i.action for i in again.items] == [dl.RecoveryAction.DELIVERED]
+    assert prov.get_delivery(engine, canonical_id).state == "succeeded"
+    assert len(sure.posts) == 1
 
 
 # ------------------------------------------------------------------ recover
 
 
-def test_crash_between_commit_and_send_is_delivered_exactly_once(engine, client, sure):
+def test_crash_between_commit_and_send_is_left_for_review(engine, client, sure):
     canonical_id = make_canonical(engine)
     prov.begin_delivery(engine, canonical_id, SURE_ACCOUNT)  # then the crash
 
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
     (item,) = report.items
-    assert (item.action, item.reason) == (dl.RecoveryAction.REDELIVERED, "absent")
-    assert item.delivery.status == dl.DeliveryStatus.DELIVERED
-    assert len(sure.posts) == 1
-    assert len(sure.keyed(canonical_id)) == 1
+    assert (item.action, item.reason) == (
+        dl.RecoveryAction.REVIEW,
+        "absent_unconfirmed",
+    )
+    assert item.delivery is None
+    assert sure.posts == []
     row = prov.get_delivery(engine, canonical_id)
-    assert (row.state, row.attempts) == ("succeeded", 2)
-    assert row.remote_id == sure.keyed(canonical_id)[0]["id"]
+    assert (row.state, row.attempts) == ("ambiguous", 1)
 
-    # Running recovery again does nothing.
-    again = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
-    assert again.items == ()
-    assert len(sure.posts) == 1
+    # Running recovery again still sends nothing and keeps it for review.
+    again = recover(engine, client, sure, **NOW_RECOVER)
+    assert [i.action for i in again.items] == [dl.RecoveryAction.REVIEW]
+    assert sure.posts == []
 
 
 def test_crash_after_send_is_found_not_resent(engine, client, sure):
@@ -584,42 +598,71 @@ def test_crash_after_send_is_found_not_resent(engine, client, sure):
     assert client.deliver_with_retry(tx, delivery.external_id).delivered
     assert prov.get_delivery(engine, canonical_id).state == "pending"
 
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
     assert [i.action for i in report.items] == [dl.RecoveryAction.DELIVERED]
     assert len(sure.posts) == 1
 
 
-def test_pending_without_text_stays_ambiguous(engine, client, sure):
+def test_lost_response_with_unkeyed_write_is_never_duplicated(engine, client, sure):
     canonical_id = make_canonical(engine)
-    prov.begin_delivery(engine, canonical_id, SURE_ACCOUNT)
+    # Sure creates the entry but drops the key, then the response is lost.
+    # The capability probe still sees a well-formed list.
+    sure.faults = ["timeout_after_unkeyed_write"]
 
-    report = dl.recover_deliveries(engine, client, **NOW_RECOVER)
+    outcome = deliver(engine, client, canonical_id)
+    assert outcome.status == dl.DeliveryStatus.AMBIGUOUS
+    assert client.supports_idempotency(refresh=True)
+
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
     assert [(i.action, i.reason) for i in report.items] == [
-        (dl.RecoveryAction.UNRESOLVED, "no_text")
+        (dl.RecoveryAction.REVIEW, "absent_unconfirmed")
     ]
+    assert len(sure.posts) == 1
+    ours = [e for e in sure.entries if e["account"]["id"] == SURE_ACCOUNT]
+    assert len(ours) == 1 and ours[0]["external_id"] is None
     assert prov.get_delivery(engine, canonical_id).state == "ambiguous"
-    assert sure.posts == []
+    with pytest.raises(prov.IllegalDeliveryTransition):
+        deliver(engine, client, canonical_id)
+    assert len(sure.posts) == 1
+
+
+def test_ambiguous_row_cannot_be_resent_through_deliver(engine, client, sure):
+    canonical_id = make_canonical(engine)
+    sure.faults = ["500"]
+    deliver(engine, client, canonical_id)
+    assert prov.get_delivery(engine, canonical_id).state == "ambiguous"
+
+    with pytest.raises(prov.IllegalDeliveryTransition):
+        deliver(engine, client, canonical_id)
+
+    assert len(sure.posts) == 1
+    row = prov.get_delivery(engine, canonical_id)
+    assert (row.state, row.attempts) == ("ambiguous", 1)
 
 
 def test_recent_rows_are_left_to_their_running_delivery(engine, client, sure):
     canonical_id = make_canonical(engine)
     prov.begin_delivery(engine, canonical_id, SURE_ACCOUNT)
 
-    report = dl.recover_deliveries(engine, client, text_for=text_for)
+    report = recover(engine, client, sure)
 
     assert [(i.action, i.reason) for i in report.items] == [
         (dl.RecoveryAction.SKIPPED, "recent")
     ]
     assert prov.get_delivery(engine, canonical_id).state == "pending"
-    later = dl.recover_deliveries(
+    later = recover(
         engine,
         client,
-        text_for=text_for,
+        sure,
         now=utc_now() + dl.DEFAULT_STALE_AFTER + timedelta(seconds=1),
     )
-    assert [i.action for i in later.items] == [dl.RecoveryAction.REDELIVERED]
+    assert [(i.action, i.reason) for i in later.items] == [
+        (dl.RecoveryAction.REVIEW, "absent_unconfirmed")
+    ]
+    assert prov.get_delivery(engine, canonical_id).state == "ambiguous"
+    assert sure.posts == []
 
 
 def test_lookup_failure_leaves_the_row_ambiguous(engine, client, sure):
@@ -628,7 +671,7 @@ def test_lookup_failure_leaves_the_row_ambiguous(engine, client, sure):
     deliver(engine, client, canonical_id)
     sure.list_error = True
 
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
     assert [(i.action, i.reason) for i in report.items] == [
         (dl.RecoveryAction.UNRESOLVED, "lookup_unknown")
@@ -637,17 +680,15 @@ def test_lookup_failure_leaves_the_row_ambiguous(engine, client, sure):
     assert len(sure.posts) == 1
 
 
-def test_recovery_never_resends_without_confirmed_idempotency(engine):
+def test_recovery_on_old_server_sends_nothing(engine):
     sure = FakeSure(old_server=True)
     client = TransactionsClient(sure, sleep=lambda _s: None)
     canonical_id = make_canonical(engine)
     prov.begin_delivery(engine, canonical_id, SURE_ACCOUNT)
 
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
-    assert [(i.action, i.reason) for i in report.items] == [
-        (dl.RecoveryAction.UNRESOLVED, "idempotency_unsupported")
-    ]
+    assert [i.action for i in report.items] != [dl.RecoveryAction.DELIVERED]
     assert prov.get_delivery(engine, canonical_id).state == "ambiguous"
     assert sure.posts == []
 
@@ -669,7 +710,7 @@ def test_lookup_on_server_without_keys_is_unknown(engine, client, sure):
     )
     sure.old_server = True  # rows no longer carry external_id/source
 
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
     assert [(i.action, i.reason) for i in report.items] == [
         (dl.RecoveryAction.UNRESOLVED, "lookup_unknown")
@@ -677,59 +718,60 @@ def test_lookup_on_server_without_keys_is_unknown(engine, client, sure):
     assert sure.posts == []
 
 
-def test_absent_but_unsupported_is_not_resent(engine, client, sure, monkeypatch):
+def test_failed_row_is_retried_only_by_deliver(engine, client, sure):
     canonical_id = make_canonical(engine)
-    prov.begin_delivery(engine, canonical_id, SURE_ACCOUNT)
-    monkeypatch.setattr(client, "supports_idempotency", lambda refresh=False: False)
+    sure.faults = ["connect"] * 3
+    deliver(engine, client, canonical_id)
+    assert prov.get_delivery(engine, canonical_id).state == "failed"
 
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    assert recover(engine, client, sure, **NOW_RECOVER).items == ()
+    assert len(sure.posts) == 3
 
-    assert [(i.action, i.reason) for i in report.items] == [
-        (dl.RecoveryAction.UNRESOLVED, "idempotency_unsupported")
-    ]
-    assert prov.get_delivery(engine, canonical_id).state == "ambiguous"
-    assert sure.posts == []
+    retry = deliver(engine, client, canonical_id)
+    assert (retry.status, retry.attempt, retry.posts) == (
+        dl.DeliveryStatus.DELIVERED,
+        2,
+        1,
+    )
+    assert len(sure.keyed(canonical_id)) == 1
 
 
-def test_repeated_timeouts_and_recoveries_never_duplicate(engine, client, sure):
+def test_repeated_recoveries_never_post(engine, client, sure):
     canonical_id = make_canonical(engine)
     sure.faults = ["timeout_after_write"]
     deliver(engine, client, canonical_id)
-    # Each recovery misses the entry and re-sends; each re-send times out
-    # after Sure answered from its key lookup.
     for _ in range(3):
         sure.hide_on_list = 1
-        sure.faults = ["timeout_after_write"]
-        report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
-        assert report.items[0].delivery.status == dl.DeliveryStatus.AMBIGUOUS
+        report = recover(engine, client, sure, **NOW_RECOVER)
+        assert [i.action for i in report.items] == [dl.RecoveryAction.REVIEW]
 
-    final = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    final = recover(engine, client, sure, **NOW_RECOVER)
 
     assert [i.action for i in final.items] == [dl.RecoveryAction.DELIVERED]
-    assert len(sure.posts) == 4
+    assert len(sure.posts) == 1
     assert len(sure.keyed(canonical_id)) == 1
     row = prov.get_delivery(engine, canonical_id)
-    assert (row.state, row.attempts) == ("succeeded", 4)
+    assert (row.state, row.attempts) == ("succeeded", 1)
 
 
-def test_crash_after_proving_absent_is_resent(engine, client, sure):
+def test_failed_remote_not_found_is_not_resent_by_recovery(engine, client, sure):
     canonical_id = make_canonical(engine)
     delivery = prov.begin_delivery(engine, canonical_id, SURE_ACCOUNT)
     prov.mark_ambiguous(engine, delivery.id, attempt=1)
     prov.mark_failed(engine, delivery.id, attempt=1, code="remote_not_found")
 
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
-    assert [i.action for i in report.items] == [dl.RecoveryAction.REDELIVERED]
-    assert len(sure.keyed(canonical_id)) == 1
-    assert prov.get_delivery(engine, canonical_id).state == "succeeded"
+    assert report.items == ()
+    assert sure.posts == []
+    assert prov.get_delivery(engine, canonical_id).state == "failed"
 
 
 def test_other_failed_rows_are_not_touched_by_recovery(engine, client, sure):
     canonical_id = make_canonical(engine)
     sure.faults = ["422"]
     deliver(engine, client, canonical_id)
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
     assert report.items == ()
     assert len(sure.posts) == 1
 
@@ -753,10 +795,13 @@ def test_lookup_ignores_other_sources_and_accounts(engine, client, sure):
         )
         entry["source"] = source
 
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
-    assert [i.action for i in report.items] == [dl.RecoveryAction.REDELIVERED]
-    assert report.items[0].delivery.code == "created"
+    assert [(i.action, i.reason) for i in report.items] == [
+        (dl.RecoveryAction.REVIEW, "absent_unconfirmed")
+    ]
+    assert sure.posts == []
+    assert prov.get_delivery(engine, canonical_id).state == "ambiguous"
 
 
 # ------------------------------------------------------------- provenance
@@ -780,7 +825,7 @@ def test_two_rows_with_our_key_are_review(engine, client, sure):
     deliver(engine, client, canonical_id)
     sure.entries.append(dict(sure.keyed(canonical_id)[0], id=str(uuid.uuid4())))
 
-    report = dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    report = recover(engine, client, sure, **NOW_RECOVER)
 
     (item,) = report.items
     assert (item.action, item.mismatched_fields) == (
@@ -794,7 +839,7 @@ def test_default_log_has_no_identifiers_or_text(engine, client, sure, capsys):
     canonical_id = make_canonical(engine)
     sure.faults = ["timeout_after_write"]
     deliver(engine, client, canonical_id)
-    dl.recover_deliveries(engine, client, text_for=text_for, **NOW_RECOVER)
+    recover(engine, client, sure, **NOW_RECOVER)
     remote_id = sure.keyed(canonical_id)[0]["id"]
 
     out = capsys.readouterr().out
