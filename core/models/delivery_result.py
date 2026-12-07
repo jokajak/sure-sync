@@ -34,3 +34,24 @@ class DeliveryResult:
     def needs_review(self) -> bool:
         """Sure returned an entry that does not match; a person must decide."""
         return self.state.startswith(DELIVERY_REVIEW_PREFIX)
+
+
+# Statuses of ``TransactionsClient.find_by_external_id`` (#7): a read-only
+# lookup of our own entry by (account, SURE_SOURCE, external_id).
+LOOKUP_FOUND = "found"
+LOOKUP_MISMATCH = "mismatch"
+LOOKUP_ABSENT = "absent"
+LOOKUP_UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class LookupResult:
+    """Outcome of a read-only lookup by ``external_id``.
+
+    ``remote_id`` is set for ``found`` and (when exactly one row matched the
+    key) ``mismatch``; ``mismatched_fields`` holds fixed words only.
+    """
+
+    status: str
+    remote_id: str | None = None
+    mismatched_fields: tuple[str, ...] = ()

@@ -46,6 +46,7 @@ class OFXHandler(FileSystemEventHandler):
         inbox=None,
         *,
         policy=DEFAULT_STABILITY,
+        allowed_suffixes=OFX_SUFFIXES,
         failed_dir=None,
         quarantine_seconds=0,
         stats=None,
@@ -53,6 +54,7 @@ class OFXHandler(FileSystemEventHandler):
     ):
         self.process_file = process_file
         self.inbox = Path(os.path.abspath(inbox)) if inbox is not None else None
+        self.allowed_suffixes = frozenset(allowed_suffixes)
         self.policy = policy
         self.startup_policy = quick_policy(policy)
         self.failed_dir = failed_dir
@@ -133,7 +135,7 @@ class OFXHandler(FileSystemEventHandler):
             return
         inbox = self.inbox or Path(os.path.abspath(os.fsdecode(raw))).parent
         path = intake_readiness.path_from_inbox_event(
-            event, inbox, OFX_SUFFIXES, include_modified=deferred_only
+            event, inbox, self.allowed_suffixes, include_modified=deferred_only
         )
         if path is not None:
             self._process(path, deferred_only=deferred_only)
@@ -146,7 +148,7 @@ class OFXHandler(FileSystemEventHandler):
                 self._publish_deferred_count()
 
     def _process(self, path, *, deferred_only=False, policy=None):
-        if not intake_readiness.is_candidate(path, OFX_SUFFIXES):
+        if not intake_readiness.is_candidate(path, self.allowed_suffixes):
             return
         # Startup scan, observer callbacks and sweeps can overlap. A single
         # lock also keeps a retained, already-attempted statement from being
@@ -164,7 +166,7 @@ class OFXHandler(FileSystemEventHandler):
     def _observe(self, path, policy):
         """Observe ``path`` and dispatch it if ready. Caller holds the lock."""
         state, sampled = intake_readiness.observe_readiness(
-            path, allowed_suffixes=OFX_SUFFIXES, policy=policy
+            path, allowed_suffixes=self.allowed_suffixes, policy=policy
         )
         if state is Readiness.IGNORED:
             self._states.pop(path, None)

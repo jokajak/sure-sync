@@ -71,6 +71,12 @@ class DeliveryErrorCode(StrEnum):
     INVALID_PAYLOAD = "invalid_payload"
     REMOTE_NOT_FOUND = "remote_not_found"
     INTERNAL_ERROR = "internal_error"
+    # The client refused to send: Sure's idempotency support is not confirmed.
+    IDEMPOTENCY_UNSUPPORTED = "idempotency_unsupported"
+    # Only with ``ambiguous``: Sure answered for this external_id with an
+    # entry that does not match (or ignored the key). Never re-sent
+    # automatically; a person decides (core.services.delivery).
+    REVIEW_REQUIRED = "review_required"
 
 
 def _in(column: str, values) -> str:

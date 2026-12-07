@@ -37,6 +37,7 @@ INVALID_TRANSACTION = "invalid_transaction"
 # it, ...) and stayed unchanged for the quarantine period: it was moved to
 # failed/ without being parsed or sent to Sure.
 INTAKE_INCOMPLETE = "intake_incomplete"
+IMPORT_NEEDS_REVIEW = "import_needs_review"
 
 
 class SafeError(ValueError):
@@ -132,6 +133,7 @@ SAFE_ERROR_RE = re.compile(
             re.escape(INVALID_TRANSACTION),
             re.escape(SURE_REPLAY_MISMATCH),
             re.escape(INTAKE_INCOMPLETE),
+            re.escape(IMPORT_NEEDS_REVIEW),
         )
     )
 )

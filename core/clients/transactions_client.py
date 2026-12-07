@@ -1,6 +1,7 @@
 import re
 import threading
 import time
+from datetime import date, timedelta
 from email.utils import parsedate_to_datetime
 
 import requests
@@ -32,7 +33,14 @@ from core.models.creation_result import (
     REVIEW_NEEDED,
     CreationResult,
 )
-from core.models.delivery_result import DeliveryResult
+from core.models.delivery_result import (
+    LOOKUP_ABSENT,
+    LOOKUP_FOUND,
+    LOOKUP_MISMATCH,
+    LOOKUP_UNKNOWN,
+    DeliveryResult,
+    LookupResult,
+)
 from core.models.transaction import Transaction
 from core.money import (
     EXPENSE,
@@ -58,6 +66,9 @@ SURE_SOURCE = "sure_sync"
 # Sure's _transaction.json.jbuilder emits these keys even when the value is
 # null, so their absence means the server predates the contract.
 IDEMPOTENCY_PROBE_KEYS = ("external_id", "source", "amount_decimal")
+
+LOOKUP_WINDOW_DAYS = 7
+LOOKUP_MAX_PAGES = 50
 
 # Retry reason (a fixed word, safe for the default log). Only an outcome that
 # proves the request never reached the server is retried: a failure to
@@ -756,6 +767,122 @@ class TransactionsClient:
             attempts=len(results),
             retry_after_seconds=results[-1].retry_after_seconds,
         )
+
+    def find_by_external_id(
+        self,
+        transaction: Transaction,
+        external_id: str,
+        window_days: int = LOOKUP_WINDOW_DAYS,
+        max_pages: int = LOOKUP_MAX_PAGES,
+    ) -> LookupResult:
+        """Look up our entry for ``external_id`` in Sure. Read-only: never POSTs.
+
+        Sure's list endpoint has no ``external_id`` filter, so this lists the
+        transaction's account between ``date - window_days`` and ``date +
+        window_days`` (no name, amount or type filter, so a rename or an
+        edited amount is still found) and keeps the rows whose
+        ``external_id`` and ``source`` are exactly ours. Fails closed:
+
+        * ``found``: exactly one such row, and it matches the account, date,
+          currency and signed amount (the create evidence check);
+        * ``mismatch``: one such row that does not match, or more than one
+          (``mismatched_fields`` names the fields, or ``duplicate``);
+        * ``absent``: every page was read, every row carried the
+          ``external_id``/``source`` keys, and none was ours. This is *not*
+          proof that nothing was ever written (the entry may have been
+          moved outside the window, or a write may still be in flight);
+          only an idempotent re-POST with the same key settles that;
+        * ``unknown``: anything else (a transport error, a non-200, a
+          malformed body, rows without the contract's keys, or more than
+          ``max_pages`` pages).
+        """
+        try:
+            day = date.fromisoformat(str(transaction.date))
+        except ValueError:
+            log("txn.lookup unknown reason=date")
+            return LookupResult(status=LOOKUP_UNKNOWN)
+        if not isinstance(external_id, str) or not external_id.strip():
+            log("txn.lookup unknown reason=external_id")
+            return LookupResult(status=LOOKUP_UNKNOWN)
+        window = timedelta(days=max(0, int(window_days)))
+        params = {
+            "account_id": transaction.account_id,
+            "start_date": (day - window).isoformat(),
+            "end_date": (day + window).isoformat(),
+            "per_page": 100,
+        }
+
+        ours = []
+        page = 1
+        while True:
+            if page > max_pages:
+                log("txn.lookup unknown reason=too_many_pages")
+                return LookupResult(status=LOOKUP_UNKNOWN)
+            params["page"] = page
+            try:
+                # No redirects: the API key stays on the configured origin.
+                response = self.base.get_response("/transactions", params=params)
+            except requests.RequestException as e:
+                log_sensitive(f"Lookup request failed: {e}")
+                log("txn.lookup unknown reason=error")
+                return LookupResult(status=LOOKUP_UNKNOWN)
+            if response.status_code != 200:
+                log(f"txn.lookup unknown reason=http_{response.status_code}")
+                return LookupResult(status=LOOKUP_UNKNOWN)
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            transactions = (
+                payload.get("transactions") if isinstance(payload, dict) else None
+            )
+            if not isinstance(transactions, list) or not all(
+                isinstance(row, dict) and "external_id" in row and "source" in row
+                for row in transactions
+            ):
+                log("txn.lookup unknown reason=malformed")
+                return LookupResult(status=LOOKUP_UNKNOWN)
+            ours.extend(
+                row
+                for row in transactions
+                if row.get("external_id") == external_id
+                and row.get("source") == SURE_SOURCE
+            )
+            if len(transactions) < params["per_page"]:
+                break
+            page += 1
+
+        if not ours:
+            log("txn.lookup absent")
+            return LookupResult(status=LOOKUP_ABSENT)
+        if len(ours) > 1:
+            log("txn.lookup mismatch fields=duplicate")
+            return LookupResult(
+                status=LOOKUP_MISMATCH, mismatched_fields=("duplicate",)
+            )
+        entry = ours[0]
+        remote_id = entry.get("id")
+        if not isinstance(remote_id, str) or not remote_id:
+            log("txn.lookup unknown reason=malformed")
+            return LookupResult(status=LOOKUP_UNKNOWN)
+        mismatched = _evidence_mismatches(entry, transaction)
+        if mismatched:
+            log(f"txn.lookup mismatch fields={','.join(mismatched)}")
+            log_sensitive(
+                f"Lookup evidence mismatch | Remote ID: {remote_id} | "
+                f"Got account: {entry.get('account')} | "
+                f"Got date: {entry.get('date')} | "
+                f"Got currency: {entry.get('currency')} | "
+                f"Got amount_decimal: {entry.get('amount_decimal')}"
+            )
+            return LookupResult(
+                status=LOOKUP_MISMATCH,
+                remote_id=remote_id,
+                mismatched_fields=tuple(mismatched),
+            )
+        log("txn.lookup found")
+        log_sensitive(f"Lookup found | Remote ID: {remote_id}")
+        return LookupResult(status=LOOKUP_FOUND, remote_id=remote_id)
 
 
 def final_delivery_state(results) -> str:
