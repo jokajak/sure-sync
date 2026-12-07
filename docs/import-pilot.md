@@ -86,10 +86,17 @@ needed. In the development Compose file, mount your private configuration
 from the host, e.g. store it in `DATA_PATH` and point both containers at
 `/app/data/route.toml`.
 
-Set both `DASHBOARD_USERNAME` and `DASHBOARD_PASSWORD` and use HTTPS for
-network access. Without both credentials, the browser upload routes stay
-disabled. The upload page uses only local assets and never sends the
-original filename to the server.
+By default, browser uploads require both `DASHBOARD_USERNAME` and
+`DASHBOARD_PASSWORD`. Use HTTPS for network access. On a trusted private
+network, you may explicitly set `SURE_SYNC_ALLOW_UNAUTHENTICATED_UPLOADS=true`
+on the dashboard and leave both credentials unset. Anyone who can reach the
+dashboard can then submit statements; do not expose that deployment publicly.
+Configured credentials still take precedence, and setting only one credential
+still fails closed. In this mode, preview and confirm must use the same
+dashboard process; after a restart, preview again.
+
+The upload page uses only local assets and never sends the original filename
+to the server.
 
 Choose **Upload statement**, select one file (16 MiB maximum), review the
 mapped account and counts, then choose **Submit for import**. Preview never
