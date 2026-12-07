@@ -190,6 +190,13 @@ again, plan again and apply the new plan. Example: a plan made under complete
 coverage gives MATCH; the same bytes are re-recorded with coverage revoked;
 the old plan is refused, and a new plan gives REVIEW.
 
+If another caller completed the import under the same evidence generation,
+`apply_plan` raises `ImportCompletedConcurrentlyError` (a typed
+`ImportConflictError`) without writing. `reconcile_local_import` catches it
+and returns the persisted result after checking that the rows match. Changed
+evidence still raises `StalePlanError`, even if the other caller completed the
+import. A failed import is not replayed as completed.
+
 **Import outcome.**
 
 ```text
