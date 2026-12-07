@@ -49,7 +49,6 @@
                                     class="meta-pill sure-account-name"
                                     data-sure-account-id="{{ account.sure_account_id }}"
                                 >{{ sure_account_names.get(account.sure_account_id | string, '') }}</span>
-                                </span>
 
                                 <span class="meta-separator">•</span>
 
@@ -103,7 +102,7 @@
                     <option value="" disabled selected hidden>Mapped Sure Account</option>
                     {% for account in sure_accounts %}
                         <option value="{{ account.id }}">
-                            {{ account.name }} ({{ account.currency }}) [{{ account.classification | title }}/{{ account.account_type | title }}]
+                            {{ account.label }}
                         </option>
                     {% endfor %}
                 </select>

@@ -181,9 +181,7 @@ function populateSureAccounts(selectedId = null) {
 
             option.value = account.id;
 
-            option.textContent =
-                `${account.name} (${account.currency}) ` +
-                `[${account.classification}/${account.account_type}]`;
+            option.textContent = account.label;
 
             select.appendChild(option);
         }
@@ -225,8 +223,7 @@ function populateSureAccountNames() {
             );
 
             if (account) {
-                el.textContent =
-                    `${account.name} (${account.currency})`;
+                el.textContent = account.label;
             } else {
                 el.remove();
             }

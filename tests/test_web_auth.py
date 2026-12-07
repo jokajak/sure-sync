@@ -119,3 +119,41 @@ def test_upload_page_requires_opt_in_and_auth(client, creds, monkeypatch):
     assert 'accept=".csv,.ofx,.qfx"' in result.text
     assert 'src="/static/upload.js"' in result.text
     assert "https://" not in result.text
+
+
+def test_account_picker_labels_include_sure_institution(client, creds, monkeypatch):
+    import json
+    import re
+
+    common = {
+        "name": "Checking",
+        "currency": "USD",
+        "classification": "asset",
+        "account_type": "depository",
+        "balance": "9999.12",
+    }
+    monkeypatch.setattr(
+        web_app.api_client,
+        "get_accounts",
+        lambda: [
+            {"id": "bank-a", "institution_name": "First Bank", **common},
+            {"id": "bank-b", "institution_name": "Second Bank", **common},
+            {"id": "no-bank", "institution_name": None, **common},
+        ],
+    )
+    monkeypatch.setattr(web_app, "get_accounts", lambda: [])
+    response = client.get("/settings/accounts", headers=_basic(*creds))
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "Checking (First Bank) (USD)" in response.text
+    assert "Checking (Second Bank) (USD)" in response.text
+    assert "Checking (USD)" in response.text
+    options = json.loads(
+        re.search(r"const allSureAccounts = (.+);", response.text).group(1)
+    )
+    assert options == [
+        {"id": "bank-a", "label": "Checking (First Bank) (USD) [Asset/Depository]"},
+        {"id": "bank-b", "label": "Checking (Second Bank) (USD) [Asset/Depository]"},
+        {"id": "no-bank", "label": "Checking (USD) [Asset/Depository]"},
+    ]
+    assert "9999.12" not in response.text
