@@ -5,6 +5,7 @@ import time
 from core.helpers.logger import log
 
 TICK_SECONDS = 1
+RECOVERY_INTERVAL_SECONDS = 300
 
 
 def sweep_if_due(handler, next_sweep, *, monotonic=None):
@@ -24,7 +25,9 @@ def sweep_if_due(handler, next_sweep, *, monotonic=None):
     return monotonic() + handler.sweep_interval_seconds
 
 
-def run_watch_loop(handler, *, sleep=None, monotonic=None, should_stop=None):
+def run_watch_loop(
+    handler, *, sleep=None, monotonic=None, should_stop=None, maintenance=None
+):
     """Sleep in one-second ticks, sweeping deferred files on their interval.
 
     Runs until ``should_stop()`` returns true (never, by default) or an
@@ -34,6 +37,13 @@ def run_watch_loop(handler, *, sleep=None, monotonic=None, should_stop=None):
     sleep = sleep or time.sleep
     monotonic = monotonic or time.monotonic
     next_sweep = monotonic() + handler.sweep_interval_seconds
+    next_recovery = monotonic()
     while not (should_stop and should_stop()):
+        if maintenance is not None and monotonic() >= next_recovery:
+            try:
+                maintenance()
+            except Exception as error:
+                log(f"delivery.recovery_failed error={type(error).__name__}")
+            next_recovery = monotonic() + RECOVERY_INTERVAL_SECONDS
         sleep(TICK_SECONDS)
         next_sweep = sweep_if_due(handler, next_sweep, monotonic=monotonic)

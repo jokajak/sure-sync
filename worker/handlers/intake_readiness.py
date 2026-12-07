@@ -1,4 +1,4 @@
-"""Read-only OFX/QFX readiness checks for the polling inbox watcher.
+"""Read-only statement readiness checks for the polling inbox watcher.
 
 The caller still selects which formats it accepts, and owns scheduling work.
 This helper never changes the inbox, parses rows, or contacts Sure.
@@ -23,6 +23,7 @@ from watchdog.events import (
 
 OFX_ONLY = frozenset({".ofx"})
 OFX_FAMILY = frozenset({".ofx", ".qfx"})
+STATEMENT_SUFFIXES = OFX_FAMILY | {".csv"}
 _TEMP_SUFFIXES = (".part", ".partial", ".tmp", ".temp", ".crdownload", ".download")
 _FOOTER_TOKENS = re.compile(rb"</ofx\s*>|<!--|<\?|<!\[CDATA\[", re.IGNORECASE)
 _FOOTER_BYTES = 8_192
@@ -58,7 +59,7 @@ class StabilityPolicy:
 def is_candidate(
     path: str | Path, allowed_suffixes: Collection[str] = OFX_ONLY
 ) -> bool:
-    """Reject temporary names without permitting formats outside OFX/QFX."""
+    """Reject temporary names without permitting unsupported formats."""
     candidate = Path(path)
     name = candidate.name.casefold()
     stem = candidate.stem.casefold()
@@ -68,7 +69,7 @@ def is_candidate(
         and not name.startswith((".", "~"))
         and not name.endswith("~")
         and not stem.endswith(_TEMP_SUFFIXES)
-        and suffix in OFX_FAMILY
+        and suffix in STATEMENT_SUFFIXES
         and suffix in allowed_suffixes
     )
 
@@ -169,7 +170,8 @@ def observe_readiness(
     A quiet size/mtime is not proof a copy completed: also require a closing
     OFX root tag and check that we read the same regular file we sampled.
     Producers should still publish by atomic rename, not resume writing a
-    final-name file after it looks complete.
+    final-name file after it looks complete. CSV has no reliable terminator;
+    its opt-in producer must publish by atomic rename.
     """
     path = Path(path)
     if not is_candidate(path, allowed_suffixes):
@@ -189,7 +191,7 @@ def observe_readiness(
             if (
                 stable_samples >= policy.stable_samples
                 and info.st_size
-                and _has_complete_footer(path, info)
+                and (path.suffix.lower() == ".csv" or _has_complete_footer(path, info))
             ):
                 return Readiness.READY, signature
         except FileNotFoundError:
