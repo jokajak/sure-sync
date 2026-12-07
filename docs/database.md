@@ -190,6 +190,13 @@ again, plan again and apply the new plan. Example: a plan made under complete
 coverage gives MATCH; the same bytes are re-recorded with coverage revoked;
 the old plan is refused, and a new plan gives REVIEW.
 
+If the import is no longer `pending` when the claim runs, the import was
+completed by another caller after this one planned. `apply_plan` raises
+`ImportCompletedConcurrentlyError` (a typed `ImportConflictError`) and
+changes nothing. The shared `reconcile_local_import` entry point catches it
+and returns the persisted replay — the same `_replay` result a completed
+import returns — after the same row-equality check.
+
 **Import outcome.**
 
 ```text

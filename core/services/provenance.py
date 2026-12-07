@@ -43,7 +43,10 @@ the same transaction that writes, before any write:
   does not change planner input.
 
 Either mismatch raises ``StalePlanError`` and nothing is written; read the
-inputs again (``planning_inputs``), plan again and apply the new plan.
+inputs again (``planning_inputs``), plan again and apply the new plan. If the
+import is no longer pending when the claim runs, the import was completed by
+another caller: ``apply_plan`` raises ``ImportCompletedConcurrentlyError``
+and nothing is written.
 
 Delivery state machine
 ----------------------
@@ -128,6 +131,10 @@ class ProvenanceError(ValueError):
 
 class ImportConflictError(ProvenanceError):
     """The same bytes were already imported for the account differently."""
+
+
+class ImportCompletedConcurrentlyError(ImportConflictError):
+    """The import was completed by another caller after this one planned."""
 
 
 class StalePlanError(ProvenanceError):
@@ -504,8 +511,10 @@ def apply_plan(
 
     ``evidence_generation`` and ``history_count`` describe the inputs the plan
     was computed from (see ``planning_inputs``); if either no longer matches,
-    ``StalePlanError`` is raised. Any error rolls everything back and leaves
-    the import ``pending`` and unchanged.
+    ``StalePlanError`` is raised. If the import was completed by another
+    caller after this one planned, ``ImportCompletedConcurrentlyError`` is
+    raised. Any error rolls everything back and leaves the import ``pending``
+    and unchanged.
 
     ``source_metadata`` maps row IDs to extra fields; only
     ``SAFE_METADATA_KEYS`` are kept.
@@ -566,7 +575,9 @@ def apply_plan(
                         raise StalePlanError(
                             "the import's evidence changed after planning"
                         )
-                    raise ProvenanceError("only a pending import can be applied")
+                    raise ImportCompletedConcurrentlyError(
+                        "the import was completed by another caller"
+                    )
                 session.expire_all()
                 record = session.get(StatementImport, import_id)
                 history_now = session.exec(

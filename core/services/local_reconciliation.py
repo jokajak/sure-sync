@@ -116,6 +116,10 @@ def reconcile_local_import(
     again or creates new canonical IDs. If evidence or canonical history moves
     while planning, the caller gets a conflict, not an automatic retry against
     evidence they did not verify. Planner review decisions remain unlinked.
+
+    If another caller completes the import between planning and applying, the
+    import is replayed from the persisted rows (after the same row-equality
+    check), the same as a completed replay.
     """
     rows = tuple(observations)
     _validate(evidence, rows)
@@ -138,14 +142,26 @@ def reconcile_local_import(
     if inputs.evidence_generation != record.evidence_generation:
         raise provenance.StalePlanError("the import's evidence changed before planning")
     plan = plan_reconciliation(rows, inputs.history, inputs.coverage)
-    applied = provenance.apply_plan(
-        engine,
-        record.id,
-        rows,
-        plan,
-        evidence_generation=inputs.evidence_generation,
-        history_count=inputs.history_count,
-    )
+    try:
+        applied = provenance.apply_plan(
+            engine,
+            record.id,
+            rows,
+            plan,
+            evidence_generation=inputs.evidence_generation,
+            history_count=inputs.history_count,
+        )
+    except provenance.ImportCompletedConcurrentlyError:
+        # Another caller completed the import between planning and applying.
+        # Return the persisted result, the same as a completed replay, after
+        # the same row-equality check. Any other failure is re-raised.
+        current = provenance.get_import(engine, record.id)
+        if current is None or current.outcome not in (
+            ImportOutcome.SUCCEEDED.value,
+            ImportOutcome.PARTIAL.value,
+        ):
+            raise
+        return _replay(engine, record.id, ImportOutcome(current.outcome), rows)
     return LocalReconciliationResult(
         import_id=applied.import_id,
         outcome=applied.outcome,

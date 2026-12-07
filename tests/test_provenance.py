@@ -1269,3 +1269,104 @@ def test_shared_local_reconciliation_cannot_commit_against_stale_history(
     )
     assert statement.outcome == ImportOutcome.PENDING
     assert prov.observations_for_import(engine, statement.id) == []
+
+
+def test_concurrent_duplicate_import_returns_replay(sqlite_pair, monkeypatch):
+    """#85: a duplicate import that loses the apply race replays the persisted
+    result instead of raising a plain ProvenanceError."""
+    a, b = sqlite_pair
+    account_id = make_account(a)
+    evidence = local_evidence(account_id)
+    rows = [obs("a", fp(account_id, 5, "-3", "parking"))]
+    imported, _ = record(
+        a,
+        account_id,
+        source_format="csv",
+        profile_name="bank-x",
+        profile_version=1,
+        currency="USD",
+        coverage_start=evidence.coverage_start,
+        coverage_end=evidence.coverage_end,
+        coverage_complete=True,
+    )
+    original = local.plan_reconciliation
+
+    def plan_then_competitor(observations, history, coverage):
+        plan = original(observations, history, coverage)
+        # A second caller applies the import on a separate connection.
+        inputs = prov.planning_inputs(b, imported.id)
+        prov.apply_plan(
+            b,
+            imported.id,
+            rows,
+            original(rows, inputs.history, inputs.coverage),
+            evidence_generation=inputs.evidence_generation,
+            history_count=inputs.history_count,
+        )
+        return plan
+
+    monkeypatch.setattr(local, "plan_reconciliation", plan_then_competitor)
+    result = local.reconcile_local_import(a, evidence, rows)
+
+    assert result.replayed
+    assert result.outcome == ImportOutcome.SUCCEEDED
+    assert len(result.rows) == 1
+    assert result.rows[0].row_id == "a"
+    assert result.rows[0].outcome == Outcome.NEW
+    assert result.created_canonical_ids == ()
+    # The replay reuses the competitor's canonical; nothing is duplicated.
+    assert table_count(a, "canonical_transaction") == 1
+    assert table_count(a, "import_observation") == 1
+    assert table_count(a, "statement_import") == 1
+
+
+def test_apply_plan_raises_typed_error_when_completed_concurrently(
+    sqlite_pair,
+):
+    """#85: apply_plan raises ImportCompletedConcurrentlyError, a typed conflict,
+    when another caller completes the import between planning and applying."""
+    a, b = sqlite_pair
+    account_id = make_account(a)
+    evidence = local_evidence(account_id)
+    rows = [obs("a", fp(account_id, 5, "-3", "parking"))]
+    imported, _ = record(
+        a,
+        account_id,
+        source_format="csv",
+        profile_name="bank-x",
+        profile_version=1,
+        currency="USD",
+        coverage_start=evidence.coverage_start,
+        coverage_end=evidence.coverage_end,
+        coverage_complete=True,
+    )
+
+    inputs = prov.planning_inputs(a, imported.id)
+    plan = plan_reconciliation(rows, inputs.history, inputs.coverage)
+
+    # A second caller applies the import on a separate connection.
+    competitor_inputs = prov.planning_inputs(b, imported.id)
+    prov.apply_plan(
+        b,
+        imported.id,
+        rows,
+        plan_reconciliation(
+            rows, competitor_inputs.history, competitor_inputs.coverage
+        ),
+        evidence_generation=competitor_inputs.evidence_generation,
+        history_count=competitor_inputs.history_count,
+    )
+
+    with pytest.raises(prov.ImportCompletedConcurrentlyError):
+        prov.apply_plan(
+            a,
+            imported.id,
+            rows,
+            plan,
+            evidence_generation=inputs.evidence_generation,
+            history_count=inputs.history_count,
+        )
+    # The typed error is a conflict, not a stale plan.
+    assert issubclass(prov.ImportCompletedConcurrentlyError, prov.ImportConflictError)
+    assert not issubclass(prov.ImportCompletedConcurrentlyError, prov.StalePlanError)
+    assert prov.get_import(a, imported.id).outcome == ImportOutcome.SUCCEEDED
