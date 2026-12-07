@@ -5,10 +5,37 @@ on:
     branches: [ "main", "master" ]
     tags: [ "v*" ]
   workflow_dispatch:
-  
+  pull_request:
+    paths:
+      - '.github/workflows/docker-publish.yml'
+      - 'Dockerfile'
+      - 'requirements*.lock'
+
+permissions: {}
+
 jobs:
+  arm64-build:
+    name: Native ARM64 container check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and check worker and dashboard
+        run: |
+          docker build --target worker-stage -t sure-sync-worker:ci .
+          docker run --rm --network none sure-sync-worker:ci python -c 'import platform; from worker.parsers import milestone_statement; assert platform.machine() == "aarch64"'
+          docker build --target web-stage -t sure-sync-web:ci .
+          docker run --rm --network none sure-sync-web:ci python -c 'import platform; from web.routes import uploads; assert platform.machine() == "aarch64"'
+
   publish:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     permissions:
       contents: read
@@ -16,40 +43,71 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up ARM64 emulation
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+        with:
+          platforms: arm64
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
 
       - name: Login to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@184bdaa0721073962dff0199f1fb9940f07167d1 # v3.5.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push Master image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: |
             ghcr.io/${{ github.repository_owner }}/sure-sync:latest
             ghcr.io/${{ github.repository_owner }}/sure-sync:${{ github.sha }}
-            
+
       - name: Build and push Worker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
           context: .
           target: worker-stage
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: |
             ghcr.io/${{ github.repository_owner }}/sure-sync-worker:latest
             ghcr.io/${{ github.repository_owner }}/sure-sync-worker:${{ github.sha }}
 
       - name: Build and push Web image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
           context: .
           target: web-stage
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: |
             ghcr.io/${{ github.repository_owner }}/sure-sync-web:latest
             ghcr.io/${{ github.repository_owner }}/sure-sync-web:${{ github.sha }}
+
+      - name: Verify published platforms
+        env:
+          IMAGE_OWNER: ${{ github.repository_owner }}
+          IMAGE_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for image in sure-sync sure-sync-worker sure-sync-web; do
+            for tag in latest "$IMAGE_SHA"; do
+              ref="ghcr.io/$IMAGE_OWNER/$image:$tag"
+              echo "Checking $ref"
+              docker buildx imagetools inspect --raw "$ref" | jq -e '
+                [.manifests[].platform | select(.os == "linux") | .architecture]
+                | index("amd64") != null and index("arm64") != null
+              ' >/dev/null
+            done
+          done
