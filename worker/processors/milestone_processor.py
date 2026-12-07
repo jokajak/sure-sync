@@ -4,8 +4,6 @@ from datetime import timedelta
 from pathlib import Path
 from threading import Lock
 
-from milestone_route import ImportRoute
-from parsers.milestone_statement import prepare_statement
 from sqlalchemy import Engine
 from sqlmodel import Session
 
@@ -35,6 +33,8 @@ from core.services.delivery import (
 from core.services.local_reconciliation import reconcile_local_import
 from core.services.reconciliation import Outcome
 from worker.handlers.intake_readiness import snapshot
+from worker.milestone_route import ImportRoute
+from worker.parsers.milestone_statement import prepare_statement
 
 # Old failed rows recorded after a list miss are not evidence of no write.
 _PROVEN_NOT_WRITTEN = {
@@ -45,7 +45,7 @@ _PROVEN_NOT_WRITTEN = {
 }
 
 
-def verify_route(engine: Engine, route: ImportRoute) -> None:
+def verify_route(engine: Engine, route: ImportRoute) -> str:
     """Verify the operator's configured target still matches the local account."""
     with Session(engine) as session:
         account = session.get(Account, route.account_id)
@@ -60,6 +60,7 @@ def verify_route(engine: Engine, route: ImportRoute) -> None:
             or (source.bank_id is not None and account.bank_id != source.bank_id)
         ):
             raise ValueError("import route does not match a saved account")
+        return account.account_name
 
 
 class MilestoneProcessor:

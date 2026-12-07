@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Upload statement | Sure Sync</title>
+    <script src="/static/upload.js" defer></script>
+</head>
+<body>
+    <nav><a href="/">Back to dashboard</a></nav>
+    <main>
+        <h1>Upload a bank statement</h1>
+        <p>Choose one CSV, OFX, or QFX file for this worker’s configured account. Maximum 16 MiB.</p>
+        <p>Only choose a CSV if you’ve verified it belongs to that account. Preview does not send transactions to Sure.</p>
+        <form id="statement-form">
+            <label for="statement-file">Statement</label>
+            <input id="statement-file" type="file" accept=".csv,.ofx,.qfx" required>
+            <button id="preview-statement" type="submit">Preview</button>
+        </form>
+        <p id="statement-status" role="status"></p>
+        <button id="confirm-statement" type="button" hidden>Submit for import</button>
+        <noscript>JavaScript is needed to preview and upload the selected file.</noscript>
+    </main>
+</body>
+</html>

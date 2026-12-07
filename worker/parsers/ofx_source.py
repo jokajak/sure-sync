@@ -3,7 +3,8 @@ from datetime import date, datetime
 
 from bs4 import Tag
 from ofxparse import OfxParser as LibraryOfxParser
-from parsers.ofx_account import AccountEvidenceStatus, statement_account_evidence
+
+from worker.parsers.ofx_account import AccountEvidenceStatus, statement_account_evidence
 
 # Do not infer a placeholder from ID length, punctuation, or repetition alone.
 FITID_PLACEHOLDERS = frozenset({"", "0", "none", "null", "n/a"})

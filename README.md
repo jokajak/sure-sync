@@ -139,6 +139,7 @@ The service will automatically process any OFX or QFX files in the **consume/** 
 - Account mappings are managed through the web dashboard.
 
 ### Web Dashboard (optional)
+- For CSV/OFX/QFX browser intake, see [the opt-in import pilot](docs/import-pilot.md#upload-from-the-dashboard-instead-of-a-file-share).
 - Access the dashboard at `http://localhost:9000` or your configured port
 - The dashboard is bound to `127.0.0.1` by default. Set `DASHBOARD_USERNAME`/`DASHBOARD_PASSWORD` before exposing it on your network (see [docs/security.md](./docs/security.md))
 - Use **Accounts** to add mapped bank accounts

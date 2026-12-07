@@ -21,6 +21,8 @@ from core.services.transaction_service import (
 )
 from web.auth import BasicAuthMiddleware, log_auth_status
 from web.routes.api import router as api_router
+from web.routes.uploads import router as upload_router
+from web.routes.uploads import uploads_enabled
 
 # Restrict permissions of files we create (sqlite db, stats.json)
 apply_umask()
@@ -28,6 +30,7 @@ apply_umask()
 app = FastAPI()
 app.add_middleware(BasicAuthMiddleware)
 app.include_router(api_router)
+app.include_router(upload_router)
 
 api_client = ApiClient(base_url=API_URL, api_key=API_KEY)
 
@@ -93,6 +96,7 @@ def home(
         headers={"Cache-Control": "no-store"},
         context={
             "sure_accounts": sure_accounts,
+            "uploads_enabled": uploads_enabled(),
             "filtered_accounts": filtered_accounts,
             "recent_transactions": recent_transactions,
             "account_names": {account.id: account.account_name for account in accounts},
@@ -135,4 +139,15 @@ def accounts(request: Request):
             "accounts": accounts,
             "sure_account_names": sure_account_names,
         },
+    )
+
+
+@app.get("/upload", response_class=HTMLResponse)
+def upload(request: Request):
+    if not uploads_enabled():
+        raise HTTPException(404, "Browser uploads are not enabled.")
+    return templates.TemplateResponse(
+        request=request,
+        name="upload.html",
+        headers={"Cache-Control": "no-store"},
     )

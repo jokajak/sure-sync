@@ -1,11 +1,13 @@
 """Operator-attested source and target for one dedicated worker inbox."""
 
+import json
 import tomllib
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from core.csv_profiles import CsvProfile, load_csv_profile
 from core.services.account_resolver import AccountBinding, SourceAccount
+from core.services.provenance import sha256_bytes
 
 
 class RouteError(ValueError):
@@ -73,3 +75,12 @@ def load_route(path: str | Path) -> ImportRoute:
         )
     except (OSError, KeyError, TypeError, ValueError):
         raise RouteError("invalid import route configuration") from None
+
+
+BROWSER_UPLOAD_PREFIX = "browser-upload-"
+
+
+def browser_route_prefix(route: ImportRoute) -> str:
+    """Bind a browser handoff to the exact route read by the worker."""
+    encoded = json.dumps(asdict(route), sort_keys=True).encode()
+    return f"{BROWSER_UPLOAD_PREFIX}{sha256_bytes(encoded)[:32]}-"

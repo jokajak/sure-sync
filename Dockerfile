@@ -46,5 +46,6 @@ CMD ["python", "-u", "worker/main.py"]
 # Stage 3: web
 FROM base AS web-stage
 COPY web/ ./web/
+COPY worker/ ./worker/
 
 CMD [ "uvicorn", "web.app:app", "--host", "0.0.0.0", "--port", "8000" ]

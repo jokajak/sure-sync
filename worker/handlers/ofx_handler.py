@@ -12,6 +12,7 @@ from core.helpers.file import ArchiveError, archive_file, move
 from core.helpers.labels import file_label
 from core.helpers.logger import log, log_sensitive
 from worker.handlers import intake_readiness
+from worker.milestone_route import BROWSER_UPLOAD_PREFIX
 
 Readiness = intake_readiness.Readiness
 DEFAULT_STABILITY = intake_readiness.StabilityPolicy()
@@ -47,6 +48,7 @@ class OFXHandler(FileSystemEventHandler):
         *,
         policy=DEFAULT_STABILITY,
         allowed_suffixes=OFX_SUFFIXES,
+        browser_prefix=None,
         failed_dir=None,
         quarantine_seconds=0,
         stats=None,
@@ -55,6 +57,7 @@ class OFXHandler(FileSystemEventHandler):
         self.process_file = process_file
         self.inbox = Path(os.path.abspath(inbox)) if inbox is not None else None
         self.allowed_suffixes = frozenset(allowed_suffixes)
+        self.browser_prefix = browser_prefix
         self.policy = policy
         self.startup_policy = quick_policy(policy)
         self.failed_dir = failed_dir
@@ -148,6 +151,10 @@ class OFXHandler(FileSystemEventHandler):
                 self._publish_deferred_count()
 
     def _process(self, path, *, deferred_only=False, policy=None):
+        if path.name.startswith(BROWSER_UPLOAD_PREFIX) and (
+            self.browser_prefix is None or not path.name.startswith(self.browser_prefix)
+        ):
+            return
         if not intake_readiness.is_candidate(path, self.allowed_suffixes):
             return
         # Startup scan, observer callbacks and sweeps can overlap. A single

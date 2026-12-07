@@ -106,3 +106,16 @@ def test_startup_warning_when_unauthenticated(monkeypatch, capsys):
     monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
     log_auth_status()
     assert "authentication is disabled" in capsys.readouterr().out
+
+
+def test_upload_page_requires_opt_in_and_auth(client, creds, monkeypatch):
+    assert client.get("/upload", headers=_basic(*creds)).status_code == 404
+    monkeypatch.setenv("SURE_SYNC_BROWSER_UPLOADS", "true")
+    monkeypatch.setenv("SURE_SYNC_IMPORT_ROUTE", "/app/data/route.toml")
+    assert client.get("/upload").status_code == 401
+    result = client.get("/upload", headers=_basic(*creds))
+    assert result.status_code == 200
+    assert result.headers["Cache-Control"] == "no-store"
+    assert 'accept=".csv,.ofx,.qfx"' in result.text
+    assert 'src="/static/upload.js"' in result.text
+    assert "https://" not in result.text

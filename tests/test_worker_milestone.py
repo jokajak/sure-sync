@@ -2,9 +2,12 @@
 
 import json
 import re
+import stat
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 from test_durable_delivery import SURE_ACCOUNT, FakeSure
 from watchdog.events import FileMovedEvent
@@ -14,6 +17,9 @@ from core.clients.transactions_client import TransactionsClient
 from core.models.account import Account
 from core.models.provenance import CanonicalTransaction, Delivery, StatementImport
 from core.models.stats import AppStats
+from web.auth import BasicAuthMiddleware
+from web.routes import uploads
+from worker.milestone_route import browser_route_prefix
 
 FIXTURES = Path(__file__).parent / "fixtures" / "qfx"
 
@@ -76,6 +82,7 @@ def pilot(tmp_path, monkeypatch, request):
         processor.process,
         inbox=inbox,
         allowed_suffixes={".csv"} if csv else {".ofx", ".qfx"},
+        browser_prefix=browser_route_prefix(load_route(route_path)),
         policy=StabilityPolicy(2, 0.002, 0.08),
     )
     try:
@@ -220,3 +227,130 @@ def test_unknown_remote_outcome_keeps_file_for_review(pilot):
     assert len(remote.posts) == 1
     with Session(engine) as session:
         assert session.exec(select(Delivery)).one().state == "ambiguous"
+
+
+@pytest.fixture
+def browser(pilot, monkeypatch):
+    inbox, _, _, _, _, route, _ = pilot
+    monkeypatch.setenv("CONSUME_PATH", str(inbox))
+    monkeypatch.setenv("SURE_SYNC_IMPORT_ROUTE", str(route))
+    monkeypatch.setenv("SURE_SYNC_BROWSER_UPLOADS", "true")
+    monkeypatch.setenv("DASHBOARD_USERNAME", "test-user")
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "test-placeholder")
+    app = FastAPI()
+    app.include_router(uploads.router)
+    app.add_middleware(BasicAuthMiddleware)
+    with TestClient(app) as client:
+        yield client
+
+
+def preview_upload(browser, data, kind="qfx", **extra):
+    return browser.post(
+        "/api/statement-upload/preview",
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Sure-Sync-Upload": "preview",
+            "X-Statement-Format": kind,
+            **extra,
+        },
+        auth=("test-user", "test-placeholder"),
+        content=data,
+    )
+
+
+def confirm_upload(browser, preview):
+    return browser.post(
+        "/api/statement-upload/confirm",
+        headers={
+            "X-Sure-Sync-Upload": "confirm",
+            "X-Statement-Token": preview["token"],
+            "X-Statement-Proof": preview["proof"],
+        },
+        auth=("test-user", "test-placeholder"),
+    )
+
+
+@pytest.mark.parametrize("pilot", ["qfx", "csv"], indirect=True)
+def test_browser_uses_existing_worker_after_confirm(browser, pilot):
+    inbox, remote, engine, watcher, _, _, stats = pilot
+    is_csv = watcher.allowed_suffixes == {".csv"}
+    data = b"Date,Memo,Amount\n2026-04-01,Deposit,-3.25\n" if is_csv else statement(1)
+    suffix = "csv" if is_csv else "qfx"
+    result = preview_upload(browser, data, kind=suffix)
+    assert result.status_code == 200
+    assert result.headers["Cache-Control"] == "no-store"
+    preview = result.json()
+    assert preview["account"] == "Test"
+    assert (preview["new"], preview["matched"], preview["needs_review"]) == (1, 0, 0)
+    staged = inbox / ".browser-uploads" / preview["token"]
+    assert stat.S_IMODE(staged.stat().st_mode) == 0o600
+    watcher.process_existing_files(inbox)
+    assert not remote.posts and totals(engine) == (0, 0, 0)
+    assert confirm_upload(browser, preview).status_code == 202
+    assert confirm_upload(browser, preview).status_code == 409
+    (file,) = inbox.glob(f"*.{suffix}")
+    assert file.read_bytes() == data
+    assert not staged.exists()
+    assert not remote.posts
+    # A legacy worker or a worker configured for another account must not pick it up.
+    prefix = watcher.browser_prefix
+    for mismatched in (None, "browser-upload-wrong-route-"):
+        watcher.browser_prefix = mismatched
+        watcher.process_existing_files(inbox)
+        assert file.exists() and not remote.posts
+    watcher.browser_prefix = prefix
+    watcher.process_existing_files(inbox)
+    assert stats.metrics.success == 1 and len(remote.posts) == 1
+    assert totals(engine) == (1, 1, 1)
+    [archived] = list((inbox / "processed").rglob(f"*.{suffix}"))
+    assert archived.read_bytes() == data
+
+    result = preview_upload(browser, data, kind=suffix)
+    assert result.json()["exact_replay"] and result.json()["new"] == 0
+    assert confirm_upload(browser, result.json()).status_code == 202
+    watcher.process_existing_files(inbox)
+    assert len(remote.posts) == 1 and totals(engine) == (1, 1, 1)
+
+
+def test_browser_auth_size_format_and_csrf(browser, pilot, monkeypatch):
+    inbox, _, engine, _, _, _, _ = pilot
+    endpoint = "/api/statement-upload/preview"
+    assert browser.post(endpoint).status_code == 401
+    assert (
+        browser.post(endpoint, auth=("test-user", "test-placeholder")).status_code
+        == 403
+    )
+    assert (
+        preview_upload(
+            browser, statement(1), **{"Sec-Fetch-Site": "cross-site"}
+        ).status_code
+        == 403
+    )
+    assert preview_upload(browser, b"not a statement").status_code == 422
+    assert preview_upload(browser, statement(1), kind="../../qfx").status_code == 415
+    monkeypatch.setattr(uploads, "MAX_STATEMENT_BYTES", 10)
+    assert preview_upload(browser, iter([b"x" * 6, b"x" * 6])).status_code == 413
+    assert list((inbox / ".browser-uploads").iterdir()) == []
+    monkeypatch.delenv("DASHBOARD_USERNAME")
+    monkeypatch.delenv("DASHBOARD_PASSWORD")
+    assert browser.post(endpoint).status_code == 404
+    assert totals(engine) == (0, 0, 0)
+
+
+def test_browser_refuses_changed_file_or_plan(browser, pilot):
+    inbox, remote, engine, watcher, _, _, _ = pilot
+    data = statement(1)
+    preview = preview_upload(browser, data).json()
+    path = inbox / ".browser-uploads" / preview["token"]
+    path.write_bytes(statement(2))
+    assert confirm_upload(browser, preview).status_code == 409
+    assert (
+        confirm_upload(browser, {**preview, "token": "../unsafe.qfx"}).status_code
+        == 400
+    )
+    assert not remote.posts and totals(engine) == (0, 0, 0)
+
+    preview = preview_upload(browser, data).json()
+    stage(inbox, watcher, "existing.qfx", data)
+    assert confirm_upload(browser, preview).status_code == 409
+    assert len(remote.posts) == 1 and totals(engine) == (1, 1, 1)
