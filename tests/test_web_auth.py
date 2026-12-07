@@ -136,7 +136,9 @@ def test_private_network_uploads_require_explicit_opt_out(client, monkeypatch):
     assert client.get("/upload").status_code == 404
     monkeypatch.setenv("SURE_SYNC_BROWSER_UPLOADS", "true")
     monkeypatch.delenv("SURE_SYNC_IMPORT_ROUTE")
-    assert client.get("/upload").status_code == 404
+    response = client.get("/upload", follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/settings/accounts"
 
 
 def test_private_network_opt_out_does_not_override_dashboard_auth(
@@ -187,3 +189,45 @@ def test_account_picker_labels_include_sure_institution(client, creds, monkeypat
         {"id": "no-bank", "label": "Checking (USD) [Asset/Depository]"},
     ]
     assert "9999.12" not in response.text
+
+
+def test_upload_button_on_the_saved_account(client, creds, monkeypatch):
+    from core.models.account import Account
+    from core.services.account_resolver import AccountBinding, SourceAccount
+    from worker.milestone_route import ImportRoute
+
+    monkeypatch.setenv("SURE_SYNC_BROWSER_UPLOADS", "true")
+    monkeypatch.delenv("SURE_SYNC_IMPORT_ROUTE", raising=False)
+    mapping = Account(
+        id=7,
+        account_name="Card mapping",
+        bank_name="Test bank",
+        account_id="000123456",
+        sure_account_id="target-account",
+    )
+    target = {
+        "id": "target-account",
+        "name": "My credit card",
+        "institution_name": "Test bank",
+        "currency": "USD",
+    }
+    monkeypatch.setattr(web_app, "get_accounts", lambda: [mapping])
+    monkeypatch.setattr(web_app.api_client, "get_accounts", lambda: [target])
+    monkeypatch.setattr(web_app, "get_engine", lambda: None)
+    route = ImportRoute(
+        7, AccountBinding(SourceAccount(account_id="000123456"), "target-account")
+    )
+    monkeypatch.setattr(
+        web_app,
+        "mapped_route",
+        lambda engine, account_id: (route, mapping.account_name),
+    )
+    account_page = client.get("/settings/accounts", headers=_basic(*creds))
+    assert account_page.status_code == 200
+    assert 'href="/settings/accounts/7/upload">Upload<' in account_page.text
+    upload_page = client.get("/settings/accounts/7/upload", headers=_basic(*creds))
+    assert upload_page.status_code == 200
+    assert 'data-account-id="7"' in upload_page.text
+    assert "My credit card (Test bank)" in upload_page.text
+    assert ".ofx,.qfx" in upload_page.text
+    assert "000123456" not in upload_page.text

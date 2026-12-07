@@ -73,7 +73,24 @@ remain there even if a later lookup confirms a delivery. If the worker reports
 confirmed rows are skipped and the unsent rows can continue. Do not manually reset
 an ambiguous delivery until you have checked Sure.
 
-## Upload from the dashboard instead of a file share
+## Upload from a saved account in the dashboard
+
+With `SURE_SYNC_BROWSER_UPLOADS=true` on the dashboard and no
+`SURE_SYNC_IMPORT_ROUTE`, open **Settings → Accounts** and choose **Upload**
+beside the saved mapping. The upload page displays the Sure destination. Select
+one OFX or QFX (up to 16 MiB), check the destination and counts, and confirm.
+No TOML file, extra mapping, or laptop file drop is needed. The service matches
+the exact statement account ID and the mapped bank ID for bank accounts.
+Credit cards do not require a bank ID. Ambiguous mappings or mismatched
+statements are rejected. Do not mix legacy file-drop and browser imports for
+the same account; existing legacy history is rejected because it cannot be
+safely deduplicated against browser imports.
+
+This mode needs the dashboard and worker to run the same release and share
+their database and server-side inbox. CSV browser uploads still require a
+configured CSV profile and a dedicated route as described below.
+
+## Upload with a dedicated route (including CSV)
 
 For the same single-account pilot, enable `SURE_SYNC_BROWSER_UPLOADS=true`
 on the **dashboard**. Both containers must use the same private

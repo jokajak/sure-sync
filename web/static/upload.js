@@ -4,12 +4,17 @@ const previewButton = document.querySelector("#preview-statement");
 const confirmButton = document.querySelector("#confirm-statement");
 const statusText = document.querySelector("#statement-status");
 let preview;
+const selection = form.dataset.accountId ? {
+    "X-Statement-Account": form.dataset.accountId,
+    "X-Statement-Binding": form.dataset.bindingTag,
+} : {};
+const formats = form.dataset.accountId ? ["ofx", "qfx"] : ["csv", "ofx", "qfx"];
 
 async function send(operation, headers, body) {
     const response = await fetch(`/api/statement-upload/${operation}`, {
         method: "POST",
         mode: "same-origin",
-        headers: { "X-Sure-Sync-Upload": operation, ...headers },
+        headers: { "X-Sure-Sync-Upload": operation, ...selection, ...headers },
         body,
     });
     const result = await response.json().catch(() => ({}));
@@ -33,8 +38,8 @@ form.addEventListener("submit", async (event) => {
     const file = input.files[0];
     if (!file) return;
     const format = file.name.split(".").pop().toLowerCase();
-    if (!["csv", "ofx", "qfx"].includes(format) || file.size > 16 * 1024 * 1024) {
-        statusText.textContent = "Choose a CSV, OFX, or QFX file up to 16 MiB.";
+    if (!formats.includes(format) || file.size > 16 * 1024 * 1024) {
+        statusText.textContent = `Choose a ${formats.join(", ").toUpperCase()} file up to 16 MiB.`;
         return;
     }
     input.disabled = previewButton.disabled = true;

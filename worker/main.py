@@ -107,13 +107,39 @@ if route_path:
     handler_options["browser_prefix"] = browser_route_prefix(route)
     maintenance = processor.recover
 else:
+    from core.services.delivery import recover_deliveries
+    from worker.mapped_upload import MAPPED_UPLOAD_PREFIX, process_mapped_upload
+
     processor = OFXProcessor(
         parser=parser, api_client=api_client, valid_mappings=valid_mappings, stats=stats
     )
 
+    handler_options["browser_prefix"] = MAPPED_UPLOAD_PREFIX
+
+    def recover_mapped_deliveries():
+        recover_deliveries(get_engine(), api_client.transaction_client)
+
+    maintenance = recover_mapped_deliveries
+
+
+def process_file(path):
+    if not route_path and os.path.basename(path).startswith(MAPPED_UPLOAD_PREFIX):
+        process_mapped_upload(
+            path,
+            get_engine(),
+            api_client.transaction_client,
+            processed_dir=PROCESSED_DIR,
+            failed_dir=FAILED_DIR,
+            stats=stats,
+            stats_path=stats_path,
+        )
+    else:
+        processor.process(path)
+
+
 # Watcher
 handler = OFXHandler(
-    processor.process,
+    process_file,
     inbox=CONSUME_PATH,
     failed_dir=FAILED_DIR,
     quarantine_seconds=INTAKE_QUARANTINE_SECONDS,
