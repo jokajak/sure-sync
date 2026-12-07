@@ -243,10 +243,20 @@ account therefore cannot silently re-deliver its history. After a crash, a
 have been sent. Recover by marking it `ambiguous` and resolving it with a
 lookup, never by posting again blindly.
 
+`mark_ambiguous` takes an optional fixed code. `core.services.delivery` uses
+`review_required` for a Sure answer that did not match the request. Recovery
+never re-sends an `ambiguous` row (it only confirms one by lookup), and
+`begin_delivery` refuses it, so only `failed` rows are retried. Without a
+code, it clears any code left by an earlier failed attempt.
+`core.services.delivery` (`deliver_canonical`, `recover_deliveries`) drives this state machine against Sure; see
+[Durable delivery](sure-delivery.md#durable-delivery). Two codes were added
+for it, `idempotency_unsupported` and `review_required`. `last_error_code`
+is a plain `String(32)` with no check constraint, so this needs no migration.
+
 **Not yet wired.** The worker, dashboard and CLI do not use these tables, and
 live ingestion is unchanged. Still to come: worker integration (record
-imports, plan from `planning_inputs`, `apply_plan`), #7 delivery through
-Sure's `external_id`, a bootstrap pass for transactions that earlier releases
+imports, plan from `planning_inputs`, `apply_plan`), calling
+`core.services.delivery` (#7) from the worker, a bootstrap pass for transactions that earlier releases
 already sent to Sure without an `external_id`, and review resolution for
 `partial` imports. Downgrading to `0002` drops the four tables and the
 provenance in them.
@@ -254,7 +264,7 @@ provenance in them.
 ## Regression tests
 
 Run `python -m pytest -q tests/test_database_migrations.py
-tests/test_provenance.py`. Add
+tests/test_provenance.py tests/test_durable_delivery.py`. Add
 `SURE_SYNC_TEST_POSTGRES_URL` only when pointing at an empty, disposable test
 database; the test creates persistent test tables and rows there. Never set
 it to a deployed database. Delete the disposable database afterward.
