@@ -2,7 +2,7 @@
 
 CI checks both the base and optional PostgreSQL Python dependencies and scans
 the worker and web images in each build variant. It runs when a
-requirements input or lock, the Dockerfile, or the audit workflow changes, and weekly
+`pyproject.toml` or a runtime lock, the Dockerfile, or the audit workflow changes, and weekly
 on the default branch. The reports print only public advisory IDs. No reports are uploaded, no images are published or run, and
 no deployed configuration, finance data, or secrets are needed.
 
@@ -24,8 +24,8 @@ justification, mitigation, owner, and expiry in a tracked maintenance issue.
 Retest at expiry; do not add blanket ignores. Once an initial baseline has been
 reviewed, add a gate for new actionable findings separately.
 
-For local testing use an isolated virtual environment for `pip-audit==2.10.1`
-and run `pip-audit --strict --disable-pip --require-hashes -r requirements.lock`
+For local testing, install the audit tools in a virtual environment with
+`python -m pip install --group audit`. Then run `pip-audit --strict --disable-pip --require-hashes -r requirements.lock`
 and the same with `-r requirements-postgres.lock`. To mirror
 the container check, build each target once with defaults and once with
 `--build-arg INSTALL_POSTGRES=true`, save the images, and run Trivy 0.77.0 with

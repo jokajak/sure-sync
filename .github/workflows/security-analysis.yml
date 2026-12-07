@@ -23,7 +23,7 @@ jobs:
           python-version: "3.12"
       - name: Install pinned scan tools
         run: >-
-          python -m pip install --disable-pip-version-check --only-binary=:all: -r requirements-security.txt
+          python -m pip install --disable-pip-version-check --only-binary=:all: --group security
       - name: Run static checks
         shell: bash
         env:

@@ -1,48 +1,45 @@
 # Dependencies and updates
 
 ## Python locks
+Declare all Python dependencies in `pyproject.toml`: the base runtime in
+`[project].dependencies`, the PostgreSQL driver in the `postgres` extra,
+and tooling in the `test`, `lint`, `security`, and `audit` groups.
+`dev` includes all four tool groups. The Dockerfile installs none of them.
 
-`requirements.txt` and `requirements-postgres.txt` are the human-edited inputs
-(direct dependencies and any version bounds). The Docker image and CI install
-the generated, hash-pinned locks instead:
-
-| Lock | Inputs | Used by |
+| Generated lock | Selection | Used by |
 | --- | --- | --- |
-| `requirements.lock` | `requirements.txt` | default image, ingestion tests |
-| `requirements-postgres.lock` | `requirements.txt`, `requirements-postgres.txt` | `INSTALL_POSTGRES=true` image, database tests |
+| `requirements.lock` | Base runtime | Default image, ingestion tests |
+| `requirements-postgres.lock` | Base runtime plus `postgres` | PostgreSQL image and database tests |
 
-The locks are universal (resolved with environment markers for every platform)
-for Python 3.12, so the same file works on amd64 and arm64 images and for local
-development. Install one with:
+Both locks target Python 3.12 on amd64 and arm64. To reproduce the test
+environment in a clean virtualenv with pip 25.1 or newer:
 
 ```sh
 python -m pip install --require-hashes --no-deps -r requirements.lock
-python -m pip install -r requirements-test.txt   # pytest/httpx, for tests
+python -m pip list --format=freeze > runtime-constraints.txt
+python -m pip install --group test -c runtime-constraints.txt
+rm runtime-constraints.txt
+python -m pip check
+python -m pytest -ra
 ```
 
-Hash-checking applies to the whole pip invocation, so install unhashed tools
-such as `requirements-test.txt` in a separate command.
+Use `requirements-postgres.lock` for PostgreSQL. Constraints keep test
+tooling from changing the installed runtime versions. For a package
+install, use `pip install .` or `pip install '.[postgres]'`. For tooling
+without the app, use `python -m pip install --group dev`.
 
-`pyproject.toml` declares the same dependencies for package installs (`pip
-install .`, the `sure-sync` CLI): mirror any change to the inputs there.
-`tests/test_dependency_inputs.py` fails if they drift or if a lock header no
-longer matches the commands below.
-
-After changing an input, regenerate both locks with [uv](https://docs.astral.sh/uv/)
-and commit them with the input change:
+After editing runtime dependencies, regenerate and commit both locks with
+[uv](https://docs.astral.sh/uv/pip/compile/):
 
 ```sh
-uv pip compile --generate-hashes --universal --python-version=3.12 \
-  requirements.txt --output-file=requirements.lock
-uv pip compile --generate-hashes --universal --python-version=3.12 \
-  requirements.txt requirements-postgres.txt --output-file=requirements-postgres.lock
+uv pip compile --generate-hashes --universal --python-version=3.12 pyproject.toml --output-file=requirements.lock
+uv pip compile --generate-hashes --universal --python-version=3.12 pyproject.toml --extra=postgres --output-file=requirements-postgres.lock
 ```
 
-Keep the exact command that uv writes into each lock header: Renovate reruns
-it to update the lock, and it needs the `--option=value` form. Add
-`--upgrade-package NAME` to move a single dependency, or `--upgrade` to refresh
-everything. When the base image's Python minor version changes, update
-`--python-version` in both commands.
+Keep the generated command in each lock header for Renovate, including the
+`--option=value` form. Add `--upgrade-package NAME` to move one dependency
+or `--upgrade` to refresh all versions. Change `--python-version` in both
+commands when the base image changes Python minor versions.
 
 ## Automated updates (Renovate)
 
@@ -51,11 +48,9 @@ everything. When the base image's Python minor version changes, update
 repository-owner action). On a weekly schedule (before 06:00 UTC on Monday) it
 opens PRs for:
 
-- the Python locks and their inputs (`pip-compile` manager) together with the
-  matching `pyproject.toml` entries (`pep621` manager; same branch, one PR), plus a weekly lock
-  file maintenance PR that refreshes transitive dependencies;
-- pinned dev tools in `requirements-lint.txt`, `requirements-security.txt` and
-  `requirements-test.txt`;
+- dependencies in `pyproject.toml` and their generated locks via the
+  `pip-compile` manager, plus weekly maintenance of locked transitive packages;
+- pinned test, lint, and audit tools declared in the same file;
 - the Dockerfile base image and Compose/workflow service images, pinned by
   digest;
 - GitHub Actions, pinned by commit SHA with a version comment.

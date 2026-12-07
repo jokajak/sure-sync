@@ -22,7 +22,7 @@ jobs:
           python-version: "3.12"
       - name: Install pinned Ruff
         run: >-
-          python -m pip install --disable-pip-version-check --only-binary=:all: -r requirements-lint.txt
+          python -m pip install --disable-pip-version-check --only-binary=:all: --group lint
       - name: Lint and check formatting
         shell: bash
         env:

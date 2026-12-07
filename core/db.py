@@ -43,7 +43,7 @@ def _engine_for(url: URL) -> Engine:
             if exc.name != "psycopg":
                 raise
             raise RuntimeError(
-                "For PostgreSQL, install requirements-postgres.txt"
+                "For PostgreSQL, install the postgres extra or requirements-postgres.lock"
             ) from exc
 
     if url.database and url.database != ":memory:":
