@@ -43,10 +43,9 @@ the same transaction that writes, before any write:
   does not change planner input.
 
 Either mismatch raises ``StalePlanError`` and nothing is written; read the
-inputs again (``planning_inputs``), plan again and apply the new plan. If the
-import is no longer pending when the claim runs, the import was completed by
-another caller: ``apply_plan`` raises ``ImportCompletedConcurrentlyError``
-and nothing is written.
+inputs again (``planning_inputs``), plan again and apply the new plan. If
+another caller completed the import under the same evidence generation,
+``apply_plan`` raises ``ImportCompletedConcurrentlyError`` without writing.
 
 Delivery state machine
 ----------------------
@@ -511,10 +510,10 @@ def apply_plan(
 
     ``evidence_generation`` and ``history_count`` describe the inputs the plan
     was computed from (see ``planning_inputs``); if either no longer matches,
-    ``StalePlanError`` is raised. If the import was completed by another
-    caller after this one planned, ``ImportCompletedConcurrentlyError`` is
-    raised. Any error rolls everything back and leaves the import ``pending``
-    and unchanged.
+    ``StalePlanError`` is raised. If another caller completed the import under
+    the same evidence generation, ``ImportCompletedConcurrentlyError`` is
+    raised. A failed import is not a completion. Errors roll back this call's
+    writes without altering changes already committed by other callers.
 
     ``source_metadata`` maps row IDs to extra fields; only
     ``SAFE_METADATA_KEYS`` are kept.
@@ -571,13 +570,17 @@ def apply_plan(
                 if claimed.rowcount != 1:
                     session.expire_all()
                     latest = session.get(StatementImport, import_id)
-                    if latest.outcome == ImportOutcome.PENDING.value:
+                    if latest is None:
+                        raise ProvenanceError("unknown import")
+                    if latest.evidence_generation != evidence_generation:
                         raise StalePlanError(
                             "the import's evidence changed after planning"
                         )
-                    raise ImportCompletedConcurrentlyError(
-                        "the import was completed by another caller"
-                    )
+                    if latest.outcome in _COMPLETED:
+                        raise ImportCompletedConcurrentlyError(
+                            "the import was completed by another caller"
+                        )
+                    raise ProvenanceError("only a pending import can be applied")
                 session.expire_all()
                 record = session.get(StatementImport, import_id)
                 history_now = session.exec(

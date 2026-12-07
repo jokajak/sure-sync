@@ -16,7 +16,7 @@ from core.config import (
     INTAKE_QUARANTINE_SECONDS,
     PROCESSED_DIR,
 )
-from core.db import init_db
+from core.db import get_engine, init_db
 from core.helpers.file import apply_umask
 from core.helpers.logger import log
 from core.models.stats import AppStats
@@ -77,10 +77,37 @@ stats = AppStats.load(stats_path, valid_mappings)
 stats.deferred = 0
 stats.save(stats_path)
 
-# ofx processor
-processor = OFXProcessor(
-    parser=parser, api_client=api_client, valid_mappings=valid_mappings, stats=stats
-)
+# Keep the existing worker path unless a dedicated import inbox is configured.
+route_path = os.getenv("SURE_SYNC_IMPORT_ROUTE")
+handler_options = {}
+maintenance = None
+if route_path:
+    from milestone_route import load_route
+    from parsers.parser import OFX_SUFFIXES
+    from processors.milestone_processor import MilestoneProcessor, verify_route
+
+    route = load_route(route_path)
+    engine = get_engine()
+    verify_route(engine, route)
+    if route.binding.sure_account_id not in sure_account_ids:
+        raise ValueError("import route target is not available in Sure")
+    processor = MilestoneProcessor(
+        engine,
+        api_client.transaction_client,
+        route,
+        processed_dir=PROCESSED_DIR,
+        failed_dir=FAILED_DIR,
+        stats=stats,
+        stats_path=stats_path,
+    )
+    handler_options["allowed_suffixes"] = (
+        {".csv"} if route.csv_profile is not None else OFX_SUFFIXES
+    )
+    maintenance = processor.recover
+else:
+    processor = OFXProcessor(
+        parser=parser, api_client=api_client, valid_mappings=valid_mappings, stats=stats
+    )
 
 # Watcher
 handler = OFXHandler(
@@ -90,6 +117,7 @@ handler = OFXHandler(
     quarantine_seconds=INTAKE_QUARANTINE_SECONDS,
     stats=stats,
     stats_path=stats_path,
+    **handler_options,
 )
 
 observer = Observer()
@@ -105,7 +133,7 @@ try:
     # Subscribe before scanning so new arrivals are not missed in between.
     handler.process_existing_files(CONSUME_PATH)
     # Stuck statements produce no events: the loop re-checks them periodically.
-    run_watch_loop(handler)
+    run_watch_loop(handler, maintenance=maintenance)
 
 except KeyboardInterrupt:
     pass

@@ -1271,15 +1271,15 @@ def test_shared_local_reconciliation_cannot_commit_against_stale_history(
     assert prov.observations_for_import(engine, statement.id) == []
 
 
-def test_concurrent_duplicate_import_returns_replay(sqlite_pair, monkeypatch):
-    """#85: a duplicate import that loses the apply race replays the persisted
-    result instead of raising a plain ProvenanceError."""
-    a, b = sqlite_pair
-    account_id = make_account(a)
+@pytest.mark.parametrize("winner", ["same_evidence", "changed_coverage", "failed"])
+def test_concurrent_duplicate_import_replay_requires_same_evidence_and_completion(
+    engine, monkeypatch, winner
+):
+    account_id = make_account(engine)
     evidence = local_evidence(account_id)
     rows = [obs("a", fp(account_id, 5, "-3", "parking"))]
     imported, _ = record(
-        a,
+        engine,
         account_id,
         source_format="csv",
         profile_name="bank-x",
@@ -1290,34 +1290,63 @@ def test_concurrent_duplicate_import_returns_replay(sqlite_pair, monkeypatch):
         coverage_complete=True,
     )
     original = local.plan_reconciliation
+    winner_canonical_id = None
 
     def plan_then_competitor(observations, history, coverage):
+        nonlocal winner_canonical_id
         plan = original(observations, history, coverage)
-        # A second caller applies the import on a separate connection.
-        inputs = prov.planning_inputs(b, imported.id)
-        prov.apply_plan(
-            b,
+        if winner == "failed":
+            prov.fail_import(engine, imported.id, "parse_error")
+            return plan
+        if winner == "changed_coverage":
+            record(
+                engine,
+                account_id,
+                source_format="csv",
+                profile_name="bank-x",
+                profile_version=1,
+                currency="USD",
+                coverage_start=evidence.coverage_start,
+                coverage_end=evidence.coverage_end,
+                coverage_complete=False,
+            )
+        inputs = prov.planning_inputs(engine, imported.id)
+        applied = prov.apply_plan(
+            engine,
             imported.id,
             rows,
             original(rows, inputs.history, inputs.coverage),
             evidence_generation=inputs.evidence_generation,
             history_count=inputs.history_count,
         )
+        winner_canonical_id = applied.canonical_ids["a"]
         return plan
 
     monkeypatch.setattr(local, "plan_reconciliation", plan_then_competitor)
-    result = local.reconcile_local_import(a, evidence, rows)
+    if winner == "failed":
+        with pytest.raises(prov.ProvenanceError) as caught:
+            local.reconcile_local_import(engine, evidence, rows)
+        assert type(caught.value) is prov.ProvenanceError
+        assert prov.get_import(engine, imported.id).outcome == ImportOutcome.FAILED
+    elif winner == "changed_coverage":
+        with pytest.raises(prov.StalePlanError, match="evidence changed"):
+            local.reconcile_local_import(engine, evidence, rows)
+        current = prov.get_import(engine, imported.id)
+        assert current.outcome == ImportOutcome.SUCCEEDED
+        assert not current.coverage_complete
+    else:
+        result = local.reconcile_local_import(engine, evidence, rows)
+        assert result.replayed
+        assert result.outcome == ImportOutcome.SUCCEEDED
+        assert len(result.rows) == 1
+        assert result.rows[0].row_id == "a"
+        assert result.rows[0].outcome == Outcome.NEW
+        assert result.rows[0].canonical_id == winner_canonical_id
+        assert result.created_canonical_ids == ()
 
-    assert result.replayed
-    assert result.outcome == ImportOutcome.SUCCEEDED
-    assert len(result.rows) == 1
-    assert result.rows[0].row_id == "a"
-    assert result.rows[0].outcome == Outcome.NEW
-    assert result.created_canonical_ids == ()
-    # The replay reuses the competitor's canonical; nothing is duplicated.
-    assert table_count(a, "canonical_transaction") == 1
-    assert table_count(a, "import_observation") == 1
-    assert table_count(a, "statement_import") == 1
+    assert table_count(engine, "canonical_transaction") == int(winner != "failed")
+    assert table_count(engine, "import_observation") == int(winner != "failed")
+    assert table_count(engine, "statement_import") == 1
 
 
 def test_apply_plan_raises_typed_error_when_completed_concurrently(

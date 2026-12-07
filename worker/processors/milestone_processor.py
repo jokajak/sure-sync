@@ -1,0 +1,228 @@
+"""Opt-in worker path from stable file through durable reconciliation and Sure."""
+
+from datetime import timedelta
+from pathlib import Path
+from threading import Lock
+
+from milestone_route import ImportRoute
+from parsers.milestone_statement import prepare_statement
+from sqlalchemy import Engine
+from sqlmodel import Session
+
+from core.helpers.errors import (
+    IMPORT_NEEDS_REVIEW,
+    SURE_API_ERROR,
+    classify_error,
+    delivery_failed,
+)
+from core.helpers.file import (
+    ArchiveError,
+    archive_file,
+    check_archive_destination,
+    move,
+)
+from core.helpers.labels import file_label
+from core.helpers.logger import log, log_sensitive
+from core.models.account import Account
+from core.models.provenance import DeliveryErrorCode, DeliveryState
+from core.services import provenance
+from core.services.delivery import (
+    DeliveryStatus,
+    DeliveryText,
+    deliver_canonical,
+    recover_deliveries,
+)
+from core.services.local_reconciliation import reconcile_local_import
+from core.services.reconciliation import Outcome
+from worker.handlers.intake_readiness import snapshot
+
+# Old failed rows recorded after a list miss are not evidence of no write.
+_PROVEN_NOT_WRITTEN = {
+    DeliveryErrorCode.CONNECTION_ERROR,
+    DeliveryErrorCode.HTTP_CLIENT_ERROR,
+    DeliveryErrorCode.INVALID_PAYLOAD,
+    DeliveryErrorCode.IDEMPOTENCY_UNSUPPORTED,
+}
+
+
+def verify_route(engine: Engine, route: ImportRoute) -> None:
+    """Verify the operator's configured target still matches the local account."""
+    with Session(engine) as session:
+        account = session.get(Account, route.account_id)
+        source = route.binding.source
+        if (
+            account is None
+            or account.sure_account_id != route.binding.sure_account_id
+            or (
+                source.account_id is not None
+                and account.account_id != source.account_id
+            )
+            or (source.bank_id is not None and account.bank_id != source.bank_id)
+        ):
+            raise ValueError("import route does not match a saved account")
+
+
+class MilestoneProcessor:
+    def __init__(
+        self, engine, client, route, *, processed_dir, failed_dir, stats, stats_path
+    ):
+        self.engine = engine
+        self.client = client
+        self.route = route
+        self.processed_dir = Path(processed_dir)
+        self.failed_dir = Path(failed_dir)
+        self.stats = stats
+        self.stats_path = stats_path
+        self.lock = Lock()
+
+    def recover(self, *, stale_after=timedelta(minutes=5)):
+        """Look up pending/ambiguous sends for this account. Never re-POST."""
+        with self.lock:
+            verify_route(self.engine, self.route)
+            return self._recover(stale_after)
+
+    def _recover(self, stale_after):
+        return recover_deliveries(
+            self.engine,
+            self.client,
+            stale_after=stale_after,
+            sure_account_id=self.route.binding.sure_account_id,
+        )
+
+    def process(self, file_path):
+        with self.lock:
+            self._process(Path(file_path))
+
+    def _process(self, path):
+        label = file_label(path.name)
+        identity = snapshot(path)
+        if identity is None:
+            return
+        review = archive_file(self.failed_dir / "needs-review", None, None, path.name)
+        rejected = archive_file(self.failed_dir, None, None, path.name)
+        try:
+            verify_route(self.engine, self.route)
+            statement = prepare_statement(
+                path,
+                account_id=self.route.account_id,
+                binding=self.route.binding,
+                csv_profile=self.route.csv_profile,
+                complete_ofx=self.route.complete_ofx,
+            )
+            if snapshot(path) != identity:
+                log(f"intake.changed file={label}")
+                return
+            dates = [row.fingerprint.posted_on for row in statement.observations]
+            # The archive name uses the row extrema. They are never evidence of
+            # complete statement coverage.
+            processed = archive_file(
+                self.processed_dir, None, None, path.name, min(dates), max(dates)
+            )
+            check_archive_destination(processed)
+            check_archive_destination(review)
+            if snapshot(path) != identity:
+                log(f"intake.changed file={label}")
+                return
+        except ArchiveError as error:
+            self._mark_failure(path, classify_error(error))
+            return
+        except Exception as error:
+            self._archive(path, rejected, identity, classify_error(error))
+            log_sensitive(
+                f"Statement preparation failed: {type(error).__name__}: {error}"
+            )
+            return
+
+        try:
+            result = reconcile_local_import(
+                self.engine, statement.evidence, statement.observations
+            )
+            uncertain = sum(row.outcome is Outcome.REVIEW for row in result.rows)
+            delivered = 0
+            requested = set()
+            unresolved = set()
+            unreachable = False
+            for row in result.rows:
+                canonical = row.canonical_id
+                if canonical is None or canonical in requested:
+                    continue
+                requested.add(canonical)
+                prior = provenance.get_delivery(self.engine, canonical)
+                if prior is not None:
+                    if prior.sure_account_id != self.route.binding.sure_account_id:
+                        unresolved.add(canonical)
+                        continue
+                    if prior.state == DeliveryState.SUCCEEDED:
+                        continue
+                    if (
+                        prior.state != DeliveryState.FAILED
+                        or prior.last_error_code not in _PROVEN_NOT_WRITTEN
+                    ):
+                        unresolved.add(canonical)
+                        continue
+                outcome = deliver_canonical(
+                    self.engine,
+                    self.client,
+                    canonical,
+                    self.route.binding.sure_account_id,
+                    text=DeliveryText(statement.display[row.row_id]),
+                )
+                if outcome.status is DeliveryStatus.DELIVERED:
+                    delivered += 1
+                else:
+                    unresolved.add(canonical)
+                    if outcome.code == delivery_failed(f"{SURE_API_ERROR}:connection"):
+                        # Preserve the remaining canonical rows for replay after
+                        # Sure returns, not another retry cycle per row.
+                        unreachable = True
+                        break
+            if unresolved and not unreachable:
+                self._recover(timedelta(0))
+                unresolved = {
+                    canonical
+                    for canonical in unresolved
+                    if not self._confirmed_for_route(canonical)
+                }
+            log(
+                f"import.completed file={label} replay={result.replayed} "
+                f"delivered={delivered} review={uncertain} unresolved={len(unresolved)}"
+            )
+            if uncertain or unresolved:
+                self._archive(
+                    path,
+                    review,
+                    identity,
+                    f"{SURE_API_ERROR}:connection"
+                    if unreachable
+                    else IMPORT_NEEDS_REVIEW,
+                )
+            else:
+                self._archive(path, processed, identity)
+        except Exception as error:
+            # Local state or a remote delivery may already have committed.
+            # Keep the original available for review, not a blind resend.
+            log_sensitive(f"Import interrupted: {type(error).__name__}: {error}")
+            self._archive(path, review, identity, IMPORT_NEEDS_REVIEW)
+
+    def _confirmed_for_route(self, canonical):
+        row = provenance.get_delivery(self.engine, canonical)
+        return (
+            row is not None
+            and row.state == DeliveryState.SUCCEEDED
+            and row.sure_account_id == self.route.binding.sure_account_id
+        )
+
+    def _mark_failure(self, path, code):
+        log(f"import.failed file={file_label(path.name)} error={code}")
+        self.stats.on_failure(path.name, code, self.stats_path)
+
+    def _archive(self, path, destination, identity, code=None):
+        try:
+            move(path, destination, expected_identity=identity)
+        except ArchiveError as error:
+            self._mark_failure(path, classify_error(error))
+            return
+        if code is None:
+            self.stats.on_success(path.name, self.stats_path)
+        else:
+            self._mark_failure(path, code)

@@ -498,6 +498,19 @@ def test_evidence_mismatch_on_create_is_review_not_failed(engine, client, sure):
     assert len(sure.posts) == 1
 
 
+def test_existing_review_is_not_cleared_by_a_later_match(engine, client, sure):
+    canonical_id = make_canonical(engine)
+    sure.mutate_on_create = lambda entry: entry.update(amount_decimal="99.00")
+    deliver(engine, client, canonical_id)
+    sure.keyed(canonical_id)[0]["amount_decimal"] = "12.34"
+
+    (item,) = recover(engine, client, sure, **NOW_RECOVER).items
+
+    assert item.action == dl.RecoveryAction.REVIEW
+    assert item.reason == "review_required"
+    assert prov.get_delivery(engine, canonical_id).state == "ambiguous"
+
+
 def test_review_row_is_not_resent_when_the_lookup_misses(engine, client, sure):
     canonical_id = make_canonical(engine)
     sure.mutate_on_create = lambda entry: entry.update(amount_decimal="99.00")
@@ -763,8 +776,23 @@ def test_failed_remote_not_found_is_not_resent_by_recovery(engine, client, sure)
     report = recover(engine, client, sure, **NOW_RECOVER)
 
     assert report.items == ()
+    with pytest.raises(prov.IllegalDeliveryTransition, match="requires reconciliation"):
+        deliver(engine, client, canonical_id)
     assert sure.posts == []
     assert prov.get_delivery(engine, canonical_id).state == "failed"
+
+
+def test_recovery_can_be_scoped_to_one_sure_account(engine, client, sure):
+    canonical_id = make_canonical(engine)
+    other_id = make_canonical(engine)
+    prov.begin_delivery(engine, canonical_id, SURE_ACCOUNT)
+    prov.begin_delivery(engine, other_id, OTHER_ACCOUNT)
+
+    report = recover(engine, client, sure, sure_account_id=SURE_ACCOUNT, **NOW_RECOVER)
+
+    assert [item.canonical_id for item in report.items] == [canonical_id]
+    assert prov.get_delivery(engine, canonical_id).state == "ambiguous"
+    assert prov.get_delivery(engine, other_id).state == "pending"
 
 
 def test_other_failed_rows_are_not_touched_by_recovery(engine, client, sure):

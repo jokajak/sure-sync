@@ -330,7 +330,7 @@ def deliver_canonical(
     backoff=1.0,
     sleep=None,
 ) -> DeliveryOutcome:
-    """Deliver one canonical transaction to Sure exactly once.
+    """Start a canonical delivery, retrying only proven no-write failures.
 
     ``client`` is a ``TransactionsClient`` (or anything with
     ``supports_idempotency`` and ``deliver_with_retry``). Raises
@@ -352,6 +352,15 @@ def deliver_canonical(
             remote_id=existing.remote_id if existing else None,
             code=SURE_IDEMPOTENCY_NOT_CONFIRMED,
         )
+
+    existing = provenance.get_delivery(engine, canonical_id)
+    if (
+        existing is not None
+        and existing.state == DeliveryState.FAILED
+        and existing.last_error_code == DeliveryErrorCode.REMOTE_NOT_FOUND
+    ):
+        # A legacy lookup miss did not establish that the write was absent.
+        raise IllegalDeliveryTransition("delivery requires reconciliation")
 
     # The intent is durable before the POST: a crash from here on leaves a
     # pending row that recover_deliveries resolves by lookup.
@@ -401,6 +410,7 @@ def recover_deliveries(
     engine: Engine,
     client,
     *,
+    sure_account_id: str | None = None,
     stale_after: timedelta = DEFAULT_STALE_AFTER,
     now: datetime | None = None,
     window_days: int | None = None,
@@ -409,14 +419,20 @@ def recover_deliveries(
 
     Read-only towards Sure: never POSTs. ``now`` (naive UTC) and
     ``stale_after`` decide which rows are old enough to belong to no running
-    delivery. See the module docstring for the rules.
+    delivery. Pass ``sure_account_id`` to scope recovery to one Sure account.
     """
+    if sure_account_id is not None and (
+        not isinstance(sure_account_id, str) or not sure_account_id.strip()
+    ):
+        raise DeliveryInputError("sure_account_id is required")
     cutoff = (now or utc_now()) - stale_after
     lookup_kwargs = {} if window_days is None else {"window_days": window_days}
     items: list[RecoveryItem] = []
     seen: set[int] = set()
 
     for row in provenance.deliveries_in_state(engine, DeliveryState.PENDING):
+        if sure_account_id is not None and row.sure_account_id != sure_account_id:
+            continue
         seen.add(row.id)
         if row.updated_at > cutoff:
             items.append(_item(row, RecoveryAction.SKIPPED, "recent"))
@@ -429,6 +445,8 @@ def recover_deliveries(
         items.append(_resolve(engine, client, row, lookup_kwargs))
 
     for row in provenance.deliveries_in_state(engine, DeliveryState.AMBIGUOUS):
+        if sure_account_id is not None and row.sure_account_id != sure_account_id:
+            continue
         if row.id in seen:
             continue
         seen.add(row.id)
@@ -466,6 +484,10 @@ def _resolve(engine, client, row, lookup_kwargs):
     lookup = client.find_by_external_id(lookup_txn, row.external_id, **lookup_kwargs)
 
     if lookup.status == LOOKUP_FOUND:
+        if row.last_error_code == DeliveryErrorCode.REVIEW_REQUIRED:
+            return _item(row, RecoveryAction.REVIEW, "review_required")
+        if not _valid_remote_id(lookup.remote_id):
+            return _item(row, RecoveryAction.UNRESOLVED, "lookup_unknown")
         try:
             done = provenance.mark_delivered(
                 engine, row.id, attempt=row.attempts, remote_id=lookup.remote_id

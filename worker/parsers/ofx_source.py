@@ -9,12 +9,34 @@ from parsers.ofx_account import AccountEvidenceStatus, statement_account_evidenc
 FITID_PLACEHOLDERS = frozenset({"", "0", "none", "null", "n/a"})
 
 
+def _statement_day(parent: Tag | None, field: str) -> date | None:
+    """Use the date printed in OFX, before ofxparse converts time to UTC."""
+    if parent is None:
+        return None
+    tags = parent.find_all(field, recursive=False)
+    if len(tags) != 1:
+        return None
+    raw_date = tags[0].get_text(strip=True)[:8]
+    if len(raw_date) != 8 or not raw_date.isascii() or not raw_date.isdigit():
+        return None
+    try:
+        return date.fromisoformat(raw_date)
+    except ValueError:
+        return None
+
+
 class OfxStatementReader(LibraryOfxParser):
     @classmethod
     def parseStmtrs(cls, stmtrs_list, accountType):  # ofxparse override
         accounts = super().parseStmtrs(stmtrs_list, accountType)
         for account, statement in zip(accounts, stmtrs_list, strict=True):
             account.qualified_evidence = statement_account_evidence(statement)
+            lists = statement.find_all("banktranlist", recursive=False)
+            transaction_list = lists[0] if len(lists) == 1 else None
+            account.statement_days = (
+                _statement_day(transaction_list, "dtstart"),
+                _statement_day(transaction_list, "dtend"),
+            )
         return accounts
 
     @classmethod
@@ -50,6 +72,7 @@ class OfxStatementReader(LibraryOfxParser):
             transaction = super().parseTransaction(element)
 
         transaction.ambiguous_fitids = raw_ids
+        transaction.statement_day = _statement_day(element, "dtposted")
         return transaction
 
 
@@ -74,6 +97,8 @@ def source_metadata(account, transaction, statement_number, row_number, signon):
     else:
         status = "unique"
 
+    statement_start, statement_end = getattr(account, "statement_days", (None, None))
+
     # Source evidence can contain financial details. Never log it or pass
     # it to Sure; persistence requires a separately reviewed private schema.
     account_status, account_evidence = getattr(
@@ -92,6 +117,9 @@ def source_metadata(account, transaction, statement_number, row_number, signon):
         "currency": (getattr(statement, "currency", "") or "").upper() or None,
         "posted_at": transaction.date,
         "posted_on": _calendar_date(transaction.date),
+        "statement_posted_on": transaction.statement_day,
+        "statement_start_on": statement_start,
+        "statement_end_on": statement_end,
         "user_at": getattr(transaction, "user_date", None),
         "raw_memo": transaction.memo,
         "raw_payee": getattr(transaction, "payee", None),
