@@ -107,3 +107,53 @@ def test_delete_flow(delete_flow, scenario):
             "method": "DELETE",
             "redirect": "manual",
         }
+
+
+# Executable check of the upload outcome display (#96): a 202 means queued,
+# and the import's failure code is shown only once processed moved past the
+# value read before confirming (last_error is global and latest-only).
+UPLOAD_HARNESS = Path(__file__).resolve().parent / "js" / "upload_harness.js"
+QUEUED = "Queued for import (ref-1). Queued does not mean imported yet;"
+
+
+@pytest.fixture(scope="module")
+def upload_flow():
+    node = shutil.which("node")
+    if node is None:
+        if os.environ.get("CI"):
+            pytest.fail("node is required in CI to run the upload harness")
+        pytest.skip("node is not installed")
+    result = subprocess.run(
+        [node, str(UPLOAD_HARNESS), str(WEB / "static" / "upload.js")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    runs = [json.loads(line) for line in result.stdout.splitlines() if line]
+    return {run["name"]: run for run in runs}
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("idempotency", "moved to needs-review; upload it again once resolved."),
+        ("stale_error_ignored", "Import finished (ref-1)."),
+        ("connection", "Nothing was lost; upload the file again later."),
+        ("needs_review", "some rows need review."),
+        ("unknown_code", "sure_api_error:500"),
+        ("success", "Import finished (ref-1)."),
+        ("never_finishes", "Still waiting for the import to finish"),
+        ("baseline_unavailable", QUEUED),
+    ],
+)
+def test_upload_outcome(upload_flow, scenario, expected):
+    run = upload_flow[scenario]
+    assert run["afterConfirm"].startswith(QUEUED)
+    assert expected in run["final"]
+    assert run["innerHTML"] == ""
+
+
+def test_upload_js_never_renders_html():
+    source = (WEB / "static" / "upload.js").read_text()
+    assert "innerHTML" not in source
