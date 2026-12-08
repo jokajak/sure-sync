@@ -44,15 +44,25 @@ async function saveAccount() {
         closeModal();
         location.reload();
     } else {
+        const body = response.status === 422 ? await response.json().catch(() => null) : null;
         alert(
-            isEditing
-                ? "Failed to update account."
-                : "Failed to save account."
+            typeof body?.detail === "string"
+                ? body.detail
+                : isEditing
+                    ? "Failed to update account."
+                    : "Failed to save account."
         );
     }
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+    const bankId = document.querySelector('#accountForm [name="bank_id"]');
+    if (bankId) {
+        bankId.addEventListener('invalid', () => {
+            if (bankId.validity.patternMismatch) bankId.setCustomValidity(bankId.title);
+        });
+        bankId.addEventListener('input', () => bankId.setCustomValidity(''));
+    }
     updateStats();
     populateSureAccountNames();
     loadAccountSync();
@@ -64,7 +74,9 @@ function openModal() {
     editingAccountId = null;
     document.getElementById("modal").style.display = "flex";
     document.querySelector(".modal-header").innerText = "Add Account";
-    document.getElementById("accountForm").reset();
+    const form = document.getElementById("accountForm");
+    form.reset();
+    form.bank_id.setCustomValidity("");
     populateSureAccounts();
 }
 
@@ -156,6 +168,7 @@ async function editAccount(id) {
     populateSureAccounts(account.sure_account_id);
     form.bank_name.value = account.bank_name || "";
     form.bank_id.value = account.bank_id || "";
+    form.bank_id.setCustomValidity("");
     form.account_name.value = account.account_name || "";
     form.account_id.value = account.account_id || "";
     form.notes.value = account.notes || "";

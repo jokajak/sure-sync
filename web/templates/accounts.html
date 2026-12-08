@@ -98,7 +98,9 @@
             <div class="modal-header">Add Account</div>
             <form id="accountForm" onsubmit="event.preventDefault(); saveAccount();"> 
                 <input type="text" name="bank_name" placeholder="Bank name" required>
-                <input type="text" name="bank_id" placeholder="Bank Id">
+                <input type="text" name="bank_id" placeholder="Bank ID"
+                       pattern="[^\p{White_Space}\p{Cc}\p{Cf}]*"
+                       title="Bank ID cannot contain spaces or invisible characters.">
                 <input type="text" name="account_name" placeholder="Account name" required>
                 <input type="text" name="account_id" placeholder="Account Id" required>
                 <select name="sure_account_id" required>
@@ -114,7 +116,7 @@
 
             <div class="actions" style="justify-content:flex-end;margin-top:10px;">
                 <button class="btn btn-edit" onclick="closeModal()">Cancel</button>
-                <button class="btn btn-add save-account-btn" onclick="saveAccount()">Save</button>
+                <button class="btn btn-add save-account-btn" type="submit" form="accountForm">Save</button>
             </div>
         </div>
     </div>

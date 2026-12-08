@@ -1,5 +1,6 @@
 import os
 from typing import Annotated
+from unicodedata import category
 
 from fastapi import APIRouter, HTTPException, Query, Response
 
@@ -32,8 +33,19 @@ async def stats():
     return AppStats.load(os.path.join(config.DATA_PATH, "stats.json"))
 
 
+def _validate_bank_id(bank_id: str | None) -> None:
+    # Bank IDs are opaque text. Reject hidden characters instead of silently
+    # rewriting an identifier and possibly creating an ambiguous mapping.
+    if bank_id and any(ch.isspace() or category(ch) in {"Cc", "Cf"} for ch in bank_id):
+        raise HTTPException(
+            422,
+            "Bank ID cannot contain spaces or invisible characters.",
+        )
+
+
 @router.post("/accounts")
 async def create_accounts(account: Account):
+    _validate_bank_id(account.bank_id)
     success = create_account(account)
     return {"account": account, "success": success}
 
@@ -53,6 +65,7 @@ async def get_account(account_id: int):
 
 @router.put("/accounts/{account_id}")
 async def edit_account(account_id: int, account: Account):
+    _validate_bank_id(account.bank_id)
     success = update_account(account_id, account)
     return {"success": success}
 
