@@ -16,7 +16,7 @@ from core.services.transaction_service import (
     LOG_MAX_CURSOR_LENGTH,
     LOG_MAX_PAGE_SIZE,
     LOG_PAGE_SIZE,
-    LogStatus,
+    DashboardLogStatus,
     get_transaction_page,
 )
 from web.auth import BasicAuthMiddleware, log_auth_status
@@ -75,13 +75,17 @@ def _sure_account_options(accounts: list[dict]) -> list[dict[str, str]]:
 @app.get("/")
 def home(
     request: Request,
-    status: LogStatus = "all",
+    status: DashboardLogStatus = "all",
     limit: Annotated[int, Query(ge=1, le=LOG_MAX_PAGE_SIZE)] = LOG_PAGE_SIZE,
     cursor: Annotated[str | None, Query(max_length=LOG_MAX_CURSOR_LENGTH)] = None,
 ):
     try:
         uploads = get_transaction_page(
-            status=status, order="newest", limit=limit, cursor=cursor
+            status=status,
+            order="newest",
+            limit=limit,
+            cursor=cursor,
+            include_deliveries=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
@@ -130,6 +134,7 @@ def home(
                     ("success", "Success"),
                     ("failed", "Failed"),
                     ("duplicate", "Duplicate"),
+                    ("unconfirmed", "Unconfirmed"),
                 )
             ],
             "newest_upload_url": upload_url(status),

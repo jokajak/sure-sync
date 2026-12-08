@@ -234,8 +234,144 @@ def test_postgres_keysets_ties_in_both_directions_and_offset_bounds(monkeypatch)
                         params["cursor"] = result.headers["x-next-cursor"]
                     else:
                         assert "x-next-cursor" not in result.headers
+            with get_engine().begin() as connection:
+                connection.execute(text('DELETE FROM "transaction"'))
+            assert_dashboard_delivery_history(pg_client)
     finally:
         get_engine().dispose()
         with admin.begin() as connection:
             connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
+
+
+def add_delivery(
+    description,
+    *,
+    state="succeeded",
+    current_target="current-sure",
+    event=NOW,
+    local_id=None,
+):
+    from core.models.account import Account
+    from core.models.provenance import CanonicalTransaction, Delivery
+
+    with Session(get_engine(), expire_on_commit=False) as session:
+        if local_id is None:
+            mapping = Account(
+                account_id="test-account",
+                account_name="Test mapping",
+                bank_name="Test bank",
+                sure_account_id="current-sure",
+            )
+            session.add(mapping)
+            session.flush()
+            local_id = mapping.id
+        identity = str(uuid.uuid4())
+        session.add(
+            CanonicalTransaction(
+                canonical_id=identity,
+                account_id=local_id,
+                posted_on=NOW.date(),
+                amount=EXACT,
+                currency="USD",
+                description_key=description,
+            )
+        )
+        session.flush()
+        session.add(
+            Delivery(
+                canonical_id=identity,
+                external_id=identity,
+                sure_account_id=current_target,
+                state=state,
+                remote_id="synthetic-remote" if state == "succeeded" else None,
+                updated_at=event,
+                delivered_at=event if state == "succeeded" else None,
+            )
+        )
+        session.commit()
+    return local_id
+
+
+def assert_dashboard_delivery_history(client):
+    from core.models.account_sync import AccountSync
+
+    add_row("legacy at same time")
+    add_row("legacy duplicate", created_at=NOW - timedelta(seconds=1), duplicate=True)
+    account_id = add_delivery("<browser-import>")
+    add_delivery(
+        "unconfirmed delivery",
+        state="ambiguous",
+        event=NOW + timedelta(seconds=3),
+        local_id=account_id,
+    )
+    add_delivery(
+        "failed delivery",
+        state="failed",
+        event=NOW + timedelta(seconds=2),
+        local_id=account_id,
+    )
+    remapped_id = add_delivery(
+        "prior Sure destination",
+        current_target="former-sure",
+        event=NOW + timedelta(seconds=1),
+    )
+    with Session(get_engine()) as session:
+        session.add(
+            AccountSync(account_id=account_id, last_synced_at=NOW - timedelta(days=1))
+        )
+        session.commit()
+
+    sync = client.get("/api/accounts-sync", auth=AUTH)
+    assert sync.status_code == 200
+    assert sync.headers["cache-control"] == "no-store"
+    by_account = {row["account_id"]: row["last_synced_at"] for row in sync.json()}
+    assert by_account[account_id] == NOW.isoformat()
+    assert remapped_id not in by_account
+
+    for outcome, description in (
+        ("unconfirmed", "unconfirmed delivery"),
+        ("failed", "failed delivery"),
+        ("duplicate", "legacy duplicate"),
+    ):
+        page = client.get("/", params={"status": outcome}, auth=AUTH)
+        dom = BeautifulSoup(page.text, "html.parser")
+        rows = dom.select(f"#uploads-tbody tr[data-status={outcome}]")
+        assert len(rows) == 1 and description in rows[0].get_text()
+
+    path = "/?status=success&limit=1"
+    for description in (
+        "prior Sure destination",
+        "legacy at same time",
+        "<browser-import>",
+    ):
+        page = client.get(path, auth=AUTH)
+        assert page.status_code == 200
+        dom = BeautifulSoup(page.text, "html.parser")
+        rows = dom.select("#uploads-tbody tr[data-status=success]")
+        assert len(rows) == 1 and description in rows[0].get_text()
+        if description == "<browser-import>":
+            assert "&lt;browser-import&gt;" in page.text
+            assert dom.select_one("#uploads-older") is None
+        else:
+            path = dom.select_one("#uploads-older")["href"]
+
+    # The existing transaction log API retains its legacy response and filters.
+    api = client.get("/api/transactions", auth=AUTH)
+    assert len(api.json()) == 2
+    assert {row["description"] for row in api.json()} == {
+        "legacy duplicate",
+        "legacy at same time",
+    }
+
+
+def test_dashboard_shows_existing_browser_delivery_and_last_sync(client):
+    assert_dashboard_delivery_history(client)
+
+
+def test_dashboard_last_sync_can_be_derived_without_a_legacy_row(client):
+    account_id = add_delivery("prior browser delivery")
+    response = client.get("/api/accounts-sync", auth=AUTH)
+    assert response.status_code == 200
+    assert response.json()[0]["account_id"] == account_id
+    assert response.json()[0]["last_synced_at"] == NOW.isoformat()

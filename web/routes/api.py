@@ -10,9 +10,9 @@ from core.services.account_service import (
     create_account,
     delete_account,
     get_account_by_id,
+    get_dashboard_account_sync,
     update_account,
 )
-from core.services.account_service import get_account_sync as get_all_account_sync
 from core.services.account_service import get_accounts as get_all_accounts
 from core.services.transaction_service import (
     LOG_MAX_CURSOR_LENGTH,
@@ -91,5 +91,6 @@ def get_transactions(
 
 
 @router.get("/accounts-sync")
-async def get_accounts_sync():
-    return get_all_account_sync()
+def get_accounts_sync(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return get_dashboard_account_sync()

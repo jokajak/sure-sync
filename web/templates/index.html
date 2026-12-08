@@ -159,7 +159,7 @@
 
                         <tbody id="uploads-tbody">
                             {% for tx in uploads %}
-                                {% set outcome = "duplicate" if tx.is_duplicate else "success" if tx.is_successful else "failed" %}
+                                {% set outcome = tx.outcome %}
                                 <tr class="{{ outcome }}-row" data-status="{{ outcome }}">
                                     <td>{{ tx.date }}</td>
                                     <td>{{ tx.description }}</td>

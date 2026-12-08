@@ -5,12 +5,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-from sqlalchemy import String, and_, case, cast, func, or_
+from sqlalchemy import String, and_, case, cast, func, or_, union_all
 from sqlmodel import Session, delete, select
 
 from core.db import get_engine
 from core.helpers.clock import to_naive_utc
 from core.models.creation_result import CreationResult
+from core.models.provenance import CanonicalTransaction, Delivery, DeliveryState
 from core.models.transaction import Transaction
 from core.models.transaction_db import Transaction as TransactionDb
 from core.money import to_api_string
@@ -44,6 +45,7 @@ def truncate_transactions():
 
 
 LogStatus = Literal["all", "success", "failed", "duplicate"]
+DashboardLogStatus = Literal["all", "success", "failed", "duplicate", "unconfirmed"]
 LogOrder = Literal["oldest", "newest"]
 LOG_PAGE_SIZE = 50
 LOG_MAX_PAGE_SIZE = 200
@@ -51,19 +53,35 @@ LOG_MAX_CURSOR_LENGTH = 512
 
 
 @dataclass(frozen=True)
+class DashboardLogRow:
+    id: int
+    created_at: datetime
+    account_id: int
+    date: str
+    description: str
+    amount: str
+    currency: str
+    message: str | None
+    outcome: str
+
+
+@dataclass(frozen=True)
 class TransactionLogPage:
-    rows: list[TransactionDb]
+    rows: list[TransactionDb] | list[DashboardLogRow]
     next_cursor: str | None
 
 
-def _decode_cursor(cursor: str, scope: list) -> tuple[datetime, int]:
+def _decode_cursor(
+    cursor: str, scope: list, *, mixed: bool = False
+) -> tuple[datetime, int]:
     try:
         raw = base64.b64decode(cursor, altchars=b"-_", validate=True)
         timestamp, row_id, cursor_scope = json.loads(raw)
         if (
             not isinstance(timestamp, str)
             or type(row_id) is not int
-            or not 0 < row_id <= 2**63 - 1
+            or not 0 < abs(row_id) <= 2**63 - 1
+            or (not mixed and row_id < 0)
             or cursor_scope != scope
         ):
             raise ValueError
@@ -76,14 +94,17 @@ def get_transaction_page(
     *,
     start_date: str | None = None,
     end_date: str | None = None,
-    status: LogStatus = "all",
+    status: DashboardLogStatus = "all",
     order: LogOrder = "oldest",
     limit: int = LOG_PAGE_SIZE,
     cursor: str | None = None,
+    include_deliveries: bool = False,
 ) -> TransactionLogPage:
     if type(limit) is not int or not 1 <= limit <= LOG_MAX_PAGE_SIZE:
         raise ValueError("Invalid transaction log page size.")
-    if status not in {"all", "success", "failed", "duplicate"}:
+    if status not in {"all", "success", "failed", "duplicate"} and not (
+        include_deliveries and status == "unconfirmed"
+    ):
         raise ValueError("Invalid transaction log status.")
     if order not in {"oldest", "newest"}:
         raise ValueError("Invalid transaction log order.")
@@ -102,7 +123,65 @@ def get_transaction_page(
     ]
 
     engine = get_engine()
-    ts, pk = TransactionDb.created_at, TransactionDb.id
+    if include_deliveries:
+        # Scope cursors to this view. Negative delivery IDs cannot collide
+        # with legacy log IDs when their timestamps are equal.
+        scope.append("dashboard-deliveries")
+        legacy = select(
+            TransactionDb.id,
+            TransactionDb.created_at,
+            TransactionDb.account_id,
+            TransactionDb.date,
+            TransactionDb.description,
+            TransactionDb.amount,
+            TransactionDb.currency,
+            TransactionDb.message,
+            case(
+                (TransactionDb.is_duplicate.is_(True), "duplicate"),
+                (TransactionDb.is_successful.is_(True), "success"),
+                else_="failed",
+            ).label("outcome"),
+        )
+        durable = (
+            select(
+                (-Delivery.id).label("id"),
+                func.coalesce(Delivery.delivered_at, Delivery.updated_at).label(
+                    "created_at"
+                ),
+                CanonicalTransaction.account_id,
+                cast(CanonicalTransaction.posted_on, String).label("date"),
+                CanonicalTransaction.description_key.label("description"),
+                CanonicalTransaction.amount,
+                CanonicalTransaction.currency,
+                Delivery.last_error_code.label("message"),
+                case(
+                    (Delivery.state == DeliveryState.SUCCEEDED, "success"),
+                    (Delivery.state == DeliveryState.FAILED, "failed"),
+                    else_="unconfirmed",
+                ).label("outcome"),
+            )
+            .select_from(Delivery)
+            .join(
+                CanonicalTransaction,
+                CanonicalTransaction.canonical_id == Delivery.canonical_id,
+            )
+        )
+        log = union_all(legacy, durable).subquery()
+        statement = select(log)
+        ts, pk = log.c.created_at, log.c.id
+        if status != "all":
+            statement = statement.where(log.c.outcome == status)
+    else:
+        statement = select(TransactionDb)
+        ts, pk = TransactionDb.created_at, TransactionDb.id
+        if status == "duplicate":
+            statement = statement.where(TransactionDb.is_duplicate.is_(True))
+        elif status != "all":
+            statement = statement.where(
+                TransactionDb.is_duplicate.is_(False),
+                TransactionDb.is_successful.is_(status == "success"),
+            )
+
     if engine.dialect.name == "sqlite":
         # SQLite compares datetime text. Legacy records may omit their
         # fractional seconds; normalize both old and new rows to six digits.
@@ -117,23 +196,15 @@ def get_transaction_page(
             return value.isoformat(sep=" ", timespec="microseconds")
         return value
 
-    statement = select(TransactionDb)
     if start is not None:
         statement = statement.where(ts > bound(start))
     if end is not None:
         statement = statement.where(ts <= bound(end))
-    if status == "duplicate":
-        statement = statement.where(TransactionDb.is_duplicate.is_(True))
-    elif status != "all":
-        statement = statement.where(
-            TransactionDb.is_duplicate.is_(False),
-            TransactionDb.is_successful.is_(status == "success"),
-        )
 
     if cursor is not None:
         if not 1 <= len(cursor) <= LOG_MAX_CURSOR_LENGTH:
             raise ValueError("Invalid transaction log cursor for these filters.")
-        after_dt, after_id = _decode_cursor(cursor, scope)
+        after_dt, after_id = _decode_cursor(cursor, scope, mixed=include_deliveries)
         after_ts = bound(after_dt)
         if order == "newest":
             statement = statement.where(
@@ -149,7 +220,13 @@ def get_transaction_page(
         statement = statement.order_by(ts.asc(), pk.asc())
 
     with Session(engine) as session:
-        rows = list(session.exec(statement.limit(limit + 1)).all())
+        if include_deliveries:
+            rows = [
+                DashboardLogRow(**row)
+                for row in session.execute(statement.limit(limit + 1)).mappings()
+            ]
+        else:
+            rows = list(session.exec(statement.limit(limit + 1)).all())
     if len(rows) <= limit:
         return TransactionLogPage(rows, None)
 
