@@ -1,6 +1,30 @@
 const pollingInterval = 3000
 let editingAccountId = null;
 
+// Plain explanations for the fixed last_error codes. Mirrors
+// web/import_display.py (a test keeps them in sync). Unknown codes are shown
+// as-is; text is only ever assigned through textContent.
+const failureText = {
+    "sure_idempotency_unsupported:probe": "Sure could not confirm duplicate-safe imports, so nothing was sent. "
+        + "The file was moved to needs-review; upload it again once resolved.",
+    "sure_api_error:connection": "Sure could not be reached. Nothing was lost; upload the file again later.",
+    "import_needs_review": "Some rows need review before they can be sent.",
+};
+
+function renderLastError(stats) {
+    const box = document.getElementById('last-error');
+    if (!box) return;
+    const code = typeof stats.last_error === 'string' ? stats.last_error : '-';
+    if (code === '-' || code === '') {
+        box.hidden = true;
+        return;
+    }
+    const file = typeof stats.last_file === 'string' ? stats.last_file : '-';
+    document.getElementById('last-error-text').textContent = failureText[code] || code;
+    document.getElementById('last-error-file').textContent = file === '-' ? '' : `(${file})`;
+    box.hidden = false;
+}
+
 async function updateStats() {
     try {
         const response = await fetch('/api/stats');
@@ -13,6 +37,7 @@ async function updateStats() {
         document.getElementById('files-success').innerText = stats.metrics.success || 0
         document.getElementById('files-failed').innerText = stats.metrics.failed || 0
         document.getElementById('files-deferred').innerText = stats.deferred || 0
+        renderLastError(stats)
     } catch (error) {
     } finally {
         setTimeout(updateStats, pollingInterval);

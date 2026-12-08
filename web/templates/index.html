@@ -43,6 +43,11 @@
                     <span class="inline-value" id="files-failed">0</span>
                 </div>
 
+                <div class="last-error" id="last-error" hidden>
+                    <span class="last-error-code" id="last-error-text"></span>
+                    <span class="last-error-file" id="last-error-file"></span>
+                </div>
+
                 <div class="divider"></div>
 
                 <div class="inline-stat deferred" title="Statements waiting in the inbox because they never became ready">
@@ -128,12 +133,42 @@
                 </div>
             </div>
 
+            <div class="card imports-card" id="recent-imports">
+                <div class="label">Recent imports</div>
+                {% if sure_unavailable %}
+                    <div class="imports-note">Sure could not be reached, so account details are unavailable. Imports below are from the local record.</div>
+                {% endif %}
+                <ul class="imports-list">
+                    {% for item, label, css, explanation in imports %}
+                        <li class="import-row import-{{ css }}">
+                            <div class="import-head">
+                                <span class="import-status {{ css }}">{{ label }}</span>
+                                <span class="import-account">{{ item.account_name or "Unknown account" }}</span>
+                                <span class="import-meta">{{ item.source_format | upper }}
+                                    {% if item.coverage_start and item.coverage_end %}&middot; {{ item.coverage_start }} to {{ item.coverage_end }}{% endif %}
+                                    &middot; {{ item.updated_at.strftime("%Y-%m-%d %H:%M") }} UTC</span>
+                            </div>
+                            <div class="import-counts">
+                                {{ item.delivered }} delivered &middot; {{ item.not_sent }} not sent &middot; {{ item.needs_review }} needs review
+                            </div>
+                            {% if explanation %}
+                                <div class="import-explanation">{{ explanation }}</div>
+                            {% endif %}
+                        </li>
+                    {% else %}
+                        <li class="imports-empty">No statement imports yet.</li>
+                    {% endfor %}
+                </ul>
+            </div>
+
             <div class="card uploads-card" id="transaction-uploads">
                 <div class="uploads-header">
                     <div class="uploads-heading">
                         <div class="label">
-                            Recent Transaction Uploads
+                            Legacy transaction log
                         </div>
+
+                        <div class="uploads-filter-status">Statement imports are listed under Recent imports.</div>
 
                         <div class="uploads-filter-status">{{ uploads | length }} on this page</div>
                     </div>

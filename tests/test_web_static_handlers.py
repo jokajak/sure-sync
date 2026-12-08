@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from web.import_display import CODE_EXPLANATIONS
+
 WEB = Path(__file__).resolve().parent.parent / "web"
 TEMPLATES = sorted((WEB / "templates").glob("*.html"))
 APP_JS = (WEB / "static" / "app.js").read_text(encoding="utf-8")
@@ -157,3 +159,64 @@ def test_upload_outcome(upload_flow, scenario, expected):
 def test_upload_js_never_renders_html():
     source = (WEB / "static" / "upload.js").read_text()
     assert "innerHTML" not in source
+
+
+# Top-bar last_error rendering (#96): plain-language text, hidden when '-',
+# assigned through textContent only.
+LAST_ERROR_HARNESS = Path(__file__).resolve().parent / "js" / "last_error_harness.js"
+
+
+@pytest.fixture(scope="module")
+def last_error_flow():
+    node = shutil.which("node")
+    if node is None:
+        if os.environ.get("CI"):
+            pytest.fail("node is required in CI to run the last-error harness")
+        pytest.skip("node is not installed")
+    result = subprocess.run(
+        [node, str(LAST_ERROR_HARNESS), str(WEB / "static" / "app.js")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    runs = [json.loads(line) for line in result.stdout.splitlines() if line]
+    return {run["name"]: run for run in runs}
+
+
+@pytest.mark.parametrize(
+    ("scenario", "hidden", "text", "file"),
+    [
+        ("none", True, "", ""),
+        ("missing", True, "", ""),
+        (
+            "idempotency",
+            False,
+            CODE_EXPLANATIONS["sure_idempotency_unsupported:probe"],
+            "(ofx-1)",
+        ),
+        ("connection", False, CODE_EXPLANATIONS["sure_api_error:connection"], ""),
+        ("needs_review", False, CODE_EXPLANATIONS["import_needs_review"], ""),
+        ("unknown", False, "sure_api_error:500", ""),
+        ("markup", False, "<img src=x onerror=alert(1)>", "(<b>f</b>)"),
+    ],
+)
+def test_last_error_display(last_error_flow, scenario, hidden, text, file):
+    run = last_error_flow[scenario]
+    assert run["hidden"] is hidden
+    assert run["text"] == text
+    assert run["file"] == file
+    assert run["innerHTML"] == ""
+
+
+def test_dashboard_js_wording_matches_python_mapping():
+    for code, text in CODE_EXPLANATIONS.items():
+        js_text = "".join(
+            re.findall(r'"([^"]*)"', _failure_text_entry(code)),
+        )
+        assert text in js_text.replace('" + "', "")
+
+
+def _failure_text_entry(code: str) -> str:
+    start = APP_JS.index(f'"{code}":') + len(code) + 3
+    return APP_JS[start : APP_JS.index(",\n", start)]

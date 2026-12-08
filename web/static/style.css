@@ -1158,3 +1158,71 @@ body {
         transform: translateY(0);
     }
 }
+/* Recent imports (#96) and last error in the top bar */
+.last-error {
+    font-size: 12px;
+    color: #b91c1c;
+    max-width: 420px;
+}
+
+.last-error[hidden] {
+    display: none;
+}
+
+.last-error-file {
+    color: #6b7280;
+    margin-left: 4px;
+}
+
+.imports-list {
+    list-style: none;
+    margin: 12px 0 0;
+    padding: 0;
+    max-height: 320px;
+    overflow: auto;
+}
+
+.import-row {
+    padding: 10px 0;
+    border-top: 1px solid rgba(17, 24, 39, 0.06);
+    font-size: 13px;
+}
+
+.import-head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: baseline;
+}
+
+.import-status {
+    font-weight: 600;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+}
+
+.import-status.delivered { background: #d1fae5; color: #065f46; }
+.import-status.pending { background: #e5e7eb; color: #374151; }
+.import-status.review { background: #fef3c7; color: #92400e; }
+.import-status.blocked,
+.import-status.failed { background: #fee2e2; color: #991b1b; }
+
+.import-account {
+    font-weight: 600;
+}
+
+.import-meta,
+.import-counts,
+.imports-note,
+.imports-empty {
+    color: #6b7280;
+}
+
+.import-explanation {
+    margin-top: 4px;
+}
+
+.imports-empty {
+    padding: 12px 0;
+}

@@ -301,6 +301,17 @@ rows returned, not database size or scan cost; consider measuring a
 timestamp-plus-ID index (including SQLite legacy timestamp normalization)
 after the provenance migration lands.
 
+## Delivery result (0004)
+
+Revision `0004_import_delivery_result` adds one nullable column,
+`statement_import.delivery_error_code` (`String(64)`). After each run the
+worker writes the fixed delivery-phase code there (for example
+`sure_idempotency_unsupported:probe` or `sure_api_error:connection`); `NULL`
+means no delivery problem. `outcome` still describes local reconciliation
+only (`pending`/`succeeded`/`partial`/`failed`) and is never changed by
+delivery. The dashboard's Recent imports card (`core.services.import_history`)
+shows `delivery_error_code` if set, otherwise the import's own `error_code`.
+
 ### Shared local reconciliation entry point
 
 `core.services.local_reconciliation.reconcile_local_import(engine, evidence,

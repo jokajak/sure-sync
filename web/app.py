@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 from typing import Annotated
 from urllib.parse import urlencode
@@ -12,6 +13,7 @@ from core.config import API_KEY, API_URL
 from core.db import get_engine, init_db
 from core.helpers.file import apply_umask
 from core.services.account_service import get_accounts
+from core.services.import_history import recent_imports
 from core.services.transaction_service import (
     LOG_MAX_CURSOR_LENGTH,
     LOG_MAX_PAGE_SIZE,
@@ -20,10 +22,13 @@ from core.services.transaction_service import (
     get_transaction_page,
 )
 from web.auth import BasicAuthMiddleware, log_auth_status
+from web.import_display import explain_code, import_status
 from web.routes.api import router as api_router
 from web.routes.uploads import mapped_uploads_enabled, uploads_enabled
 from web.routes.uploads import router as upload_router
 from worker.mapped_upload import MappedUploadError, mapped_route, mapping_tag
+
+logger = logging.getLogger(__name__)
 
 # Restrict permissions of files we create (sqlite db, stats.json)
 apply_umask()
@@ -92,30 +97,48 @@ def home(
             params["cursor"] = new_cursor
         return f"/?{urlencode(params)}#transaction-uploads"
 
-    sure_accounts = api_client.get_accounts()
-    accounts = get_accounts()
-    filtered_accounts = [
-        a for a in accounts if a.sure_account_id in {sa["id"] for sa in sure_accounts}
+    imports = [
+        (item, *import_status(item), explain_code(item.error_code))
+        for item in recent_imports(get_engine())
     ]
-    recent_transactions = {}
-    for account in filtered_accounts:
-        response = api_client.get_transactions(
-            params={"account_id": account.sure_account_id}
-        )
-        txs = response.get("transactions", [])
+    accounts = get_accounts()
+    # A Sure outage must not hide the local import history above.
+    sure_unavailable = False
+    try:
+        sure_accounts = api_client.get_accounts()
+        filtered_accounts = [
+            a
+            for a in accounts
+            if a.sure_account_id in {sa["id"] for sa in sure_accounts}
+        ]
+        recent_transactions = {}
+        for account in filtered_accounts:
+            response = api_client.get_transactions(
+                params={"account_id": account.sure_account_id}
+            )
+            txs = response.get("transactions", [])
 
-        if txs:
-            raw_date = txs[0].get("date")
-            dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
-            recent_transactions[account.sure_account_id] = dt.strftime("%A, %b %d, %Y")
-        else:
-            recent_transactions[account.sure_account_id] = None
+            if txs:
+                raw_date = txs[0].get("date")
+                dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+                recent_transactions[account.sure_account_id] = dt.strftime(
+                    "%A, %b %d, %Y"
+                )
+            else:
+                recent_transactions[account.sure_account_id] = None
+    except Exception as exc:
+        # Type only: exception text may carry remote response details.
+        logger.warning("Sure account lookup failed: %s", type(exc).__name__)
+        sure_unavailable = True
+        sure_accounts, filtered_accounts, recent_transactions = [], [], {}
 
     return templates.TemplateResponse(
         request=request,
         name="index.html",
         headers={"Cache-Control": "no-store"},
         context={
+            "imports": imports,
+            "sure_unavailable": sure_unavailable,
             "sure_accounts": _sure_account_options(sure_accounts),
             "uploads_enabled": uploads_enabled(),
             "filtered_accounts": filtered_accounts,
