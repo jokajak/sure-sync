@@ -44,10 +44,13 @@ async function saveAccount() {
         closeModal();
         location.reload();
     } else {
+        const body = response.status === 422 ? await response.json().catch(() => null) : null;
         alert(
-            isEditing
-                ? "Failed to update account."
-                : "Failed to save account."
+            typeof body?.detail === "string"
+                ? body.detail
+                : isEditing
+                    ? "Failed to update account."
+                    : "Failed to save account."
         );
     }
 }

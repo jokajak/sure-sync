@@ -452,3 +452,43 @@ def test_identical_purchase_counts_across_overlapping_exports(ingest):
     if sent_by_export == [1, 0, 0]:
         raise IdenticalPurchaseDropped("Sure received one of three distinct purchases")
     assert sent_by_export == [2, 0, 1]
+
+
+@pytest.mark.parametrize(
+    "bank_id",
+    [
+        "000\u200b000001",
+        "000000001\ufeff",
+        "000\x00000001",
+        "000\u00a0000001",
+        "000 000001",
+    ],
+)
+def test_account_form_api_rejects_invisible_bank_id_on_create_and_edit(ingest, bank_id):
+    _, _, _, client = ingest
+    invalid = {**MAPPING, "bank_id": bank_id}
+    created = client.post("/api/accounts", json=invalid)
+    assert created.status_code == 422
+    assert created.json() == {
+        "detail": "Bank ID cannot contain spaces or invisible characters."
+    }
+    assert client.get("/api/accounts").json() == []
+    account_id = map_account(client)
+    updated = client.put(f"/api/accounts/{account_id}", json=invalid)
+    assert updated.status_code == 422
+    assert updated.json() == created.json()
+    assert (
+        client.get(f"/api/accounts/{account_id}").json()["bank_id"]
+        == MAPPING["bank_id"]
+    )
+
+
+def test_account_form_allows_blank_bank_id_and_keeps_leading_zeros(ingest):
+    _, _, _, client = ingest
+    response = client.post("/api/accounts", json={**MAPPING, "bank_id": ""})
+    assert response.json()["success"]
+    saved = client.get("/api/accounts").json()[0]
+    assert saved["bank_id"] == ""
+    updated = client.put(f"/api/accounts/{saved['id']}", json=MAPPING)
+    assert updated.json()["success"]
+    assert client.get(f"/api/accounts/{saved['id']}").json()["bank_id"] == "000000001"
