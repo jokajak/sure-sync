@@ -1,9 +1,11 @@
+from sqlalchemy import func
 from sqlmodel import Session, select
 
 from core.db import get_engine
 from core.helpers.clock import utc_now
 from core.models.account import Account
 from core.models.account_sync import AccountSync
+from core.models.provenance import CanonicalTransaction, Delivery, DeliveryState
 
 
 def create_account(account: Account) -> bool:
@@ -76,3 +78,39 @@ def get_account_sync():
         statement = select(AccountSync)
         results = session.exec(statement)
         return results.all()
+
+
+def get_dashboard_account_sync():
+    """Combine legacy last-sync records with confirmed deliveries, without writes."""
+    with Session(get_engine()) as session:
+        legacy = {
+            record.account_id: record
+            for record in session.exec(
+                select(AccountSync).order_by(AccountSync.last_synced_at)
+            )
+        }
+        confirmed = session.exec(
+            select(Account.id, func.max(Delivery.delivered_at))
+            .select_from(Account)
+            .join(CanonicalTransaction, CanonicalTransaction.account_id == Account.id)
+            .join(
+                Delivery,
+                (Delivery.canonical_id == CanonicalTransaction.canonical_id)
+                & (Delivery.sure_account_id == Account.sure_account_id),
+            )
+            .where(
+                Delivery.state == DeliveryState.SUCCEEDED,
+                Delivery.delivered_at.is_not(None),
+            )
+            .group_by(Account.id)
+        )
+        for account_id, timestamp in confirmed:
+            prior = legacy.get(account_id)
+            if prior is None or timestamp > prior.last_synced_at:
+                legacy[account_id] = AccountSync(
+                    id=prior.id if prior else None,
+                    account_id=account_id,
+                    created_at=prior.created_at if prior else timestamp,
+                    last_synced_at=timestamp,
+                )
+        return [legacy[account_id] for account_id in sorted(legacy)]
