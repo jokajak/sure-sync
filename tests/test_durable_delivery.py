@@ -20,6 +20,7 @@ from core.clients.transactions_client import SURE_SOURCE, TransactionsClient
 from core.helpers.clock import utc_now
 from core.models.account import Account
 from core.models.provenance import DeliveryErrorCode, DeliveryState
+from core.models.transaction import Transaction
 from core.services import delivery as dl
 from core.services import provenance as prov
 from core.services.reconciliation import (
@@ -150,8 +151,11 @@ class FakeSure:
     from that many list calls (an entry moved outside the window).
     """
 
-    def __init__(self, old_server=False):
+    def __init__(self, old_server=False, seed=True):
         self.old_server = old_server
+        # list_old_shape: the list endpoint omits the contract's keys (while
+        # the create response still echoes them).
+        self.list_old_shape = False
         self.entries = []
         self.posts = []
         self.faults = []
@@ -160,7 +164,8 @@ class FakeSure:
         self.list_error = False
         self.mutate_on_create = None
         # An unrelated entry so the capability probe has a row to inspect.
-        self._insert(
+        # seed=False is a brand-new Sure family (#96).
+        seed and self._insert(
             {
                 "account_id": OTHER_ACCOUNT,
                 "date": "2023-12-31",
@@ -193,8 +198,8 @@ class FakeSure:
     def keyed(self, external_id):
         return [e for e in self.entries if e["external_id"] == external_id]
 
-    def render(self, entry):
-        if self.old_server:
+    def render(self, entry, old_server=False):
+        if self.old_server or old_server:
             return {
                 k: v
                 for k, v in entry.items()
@@ -223,7 +228,10 @@ class FakeSure:
         per_page = params.get("per_page", 25)
         page = params.get("page", 1)
         chunk = rows[(page - 1) * per_page : page * per_page]
-        return FakeResponse(200, {"transactions": [self.render(r) for r in chunk]})
+        shape = {"old_server": True} if self.list_old_shape else {}
+        return FakeResponse(
+            200, {"transactions": [self.render(r, **shape) for r in chunk]}
+        )
 
     def post_response(self, path, json=None):
         assert path == "/transactions"
@@ -875,3 +883,247 @@ def test_default_log_has_no_identifiers_or_text(engine, client, sure, capsys):
     assert "delivery.recover item action=delivered reason=found" in out
     for secret in (canonical_id, remote_id, SURE_ACCOUNT, "Synthetic Payee", "12.34"):
         assert secret not in out
+
+
+# ----------------------------------------------- bootstrap write (issue #96)
+
+
+def _empty_client(**kwargs):
+    sure = FakeSure(seed=False, **kwargs)
+    return sure, TransactionsClient(sure, sleep=lambda _s: None, clock=lambda: 0.0)
+
+
+def _txn(**overrides):
+    values = {
+        "account_id": SURE_ACCOUNT,
+        "date": "2024-01-02",
+        "amount": "12.34",
+        "name": "Synthetic Payee",
+        "nature": "expense",
+        "currency": "USD",
+    }
+    values.update(overrides)
+    return Transaction(**values)
+
+
+def test_supports_idempotency_never_grants_a_bootstrap():
+    sure, client = _empty_client()
+    assert client.supports_idempotency() is False
+    assert sure.posts == []
+
+
+def test_empty_family_bootstraps_then_continues_normally():
+    sure, client = _empty_client()
+
+    first = client.deliver_with_retry(_txn(), "key-1", attempts=3)
+    second = client.deliver_with_retry(_txn(amount="5.00"), "key-2")
+
+    assert first.state == "created" and first.attempts == 1
+    assert second.state == "created"
+    assert len(sure.posts) == 2
+    assert client.supports_idempotency() is True
+
+
+def test_bootstrap_whose_reprobe_lacks_keys_is_review_and_revokes():
+    sure, client = _empty_client()
+    sure.list_old_shape = True  # server ignored the key: list shows no keys
+
+    first = client.deliver_with_retry(_txn(), "key-1")
+    later = client.deliver_with_retry(_txn(amount="5.00"), "key-2")
+
+    assert first.state == "review:sure_idempotency_unsupported"
+    assert first.remote_id
+    assert later.state == "failed:sure_idempotency_unsupported:probe"
+    assert len(sure.posts) == 1
+    assert client.supports_idempotency() is False
+
+
+def test_ambiguous_bootstrap_is_not_resent_and_not_repeated():
+    sure, client = _empty_client()
+    sure.faults = ["500"]
+
+    first = client.deliver_with_retry(_txn(), "key-1", attempts=3)
+    same_key = client.deliver_with_retry(_txn(), "key-1", attempts=3)
+    other_key = client.deliver_with_retry(_txn(amount="5.00"), "key-2")
+
+    assert first.state == "ambiguous" and first.attempts == 1
+    assert same_key.state == "failed:sure_idempotency_unsupported:probe"
+    assert other_key.state == "failed:sure_idempotency_unsupported:probe"
+    assert len(sure.posts) == 1
+
+
+def test_ambiguous_bootstrap_that_landed_is_seen_by_the_next_probe_only():
+    sure, client = _empty_client()
+    sure.faults = ["timeout_after_write"]
+
+    first = client.deliver_with_retry(_txn(), "key-1", attempts=3)
+    assert first.state == "ambiguous" and first.attempts == 1
+
+    # No second bootstrap: the family is no longer empty, so the ordinary
+    # probe decides (a keyed row is visible, so the contract is confirmed).
+    other = client.deliver_with_retry(_txn(amount="5.00"), "key-2")
+    assert other.state == "created"
+    assert len(sure.posts) == 2
+
+
+def test_bootstrap_has_no_connect_retry_and_a_later_bootstrap_is_allowed():
+    sure, client = _empty_client()
+    sure.faults = ["connect", "422"]
+
+    first = client.deliver_with_retry(_txn(), "key-1", attempts=3)
+    assert first.state == "failed:sure_api_error:connection"
+    assert first.attempts == 1 and len(sure.posts) == 1
+
+    second = client.deliver_with_retry(_txn(), "key-1", attempts=3)
+    assert second.state == "failed:sure_api_error:422"
+    assert second.attempts == 1 and len(sure.posts) == 2
+
+    third = client.deliver_with_retry(_txn(), "key-1", attempts=3)
+    assert third.state == "created"
+    assert client.supports_idempotency() is True
+
+
+def test_invalid_transaction_does_not_spend_the_bootstrap():
+    sure, client = _empty_client()
+
+    bad = client.deliver_with_retry(_txn(name=""), "key-1")
+    good = client.deliver_with_retry(_txn(), "key-1")
+
+    assert bad.state == "failed:invalid_transaction" and bad.attempts == 0
+    assert good.state == "created"
+
+
+def test_concurrent_caller_is_refused_while_a_bootstrap_is_in_flight():
+    sure, client = _empty_client()
+    seen = []
+
+    def during_post(_params):
+        seen.append(client.deliver_with_retry(_txn(amount="5.00"), "key-2"))
+        with client.idempotency_gate() as gate:
+            seen.append(gate.mode)
+
+    sure.before_post = during_post
+
+    first = client.deliver_with_retry(_txn(), "key-1")
+
+    assert first.state == "created"
+    assert seen[0].state == "failed:sure_idempotency_unsupported:probe"
+    assert seen[0].attempts == 0
+    assert seen[1] == "refused"
+    assert len(sure.posts) == 1
+
+
+def test_an_unused_bootstrap_gate_frees_the_slot():
+    sure, client = _empty_client()
+
+    with client.idempotency_gate() as gate:
+        assert gate.mode == "bootstrap"
+    with client.idempotency_gate() as again:
+        assert again.mode == "bootstrap"
+    assert sure.posts == []
+
+
+def test_a_bootstrap_gate_sends_only_once():
+    sure, client = _empty_client()
+    sure.faults = ["500"]
+
+    with client.idempotency_gate() as gate:
+        first = client.deliver_with_retry(_txn(), "key-1", gate=gate)
+        again = client.deliver_with_retry(_txn(), "key-1", gate=gate)
+
+    assert first.state == "ambiguous"
+    assert again.state == "failed:sure_idempotency_unsupported:probe"
+    assert len(sure.posts) == 1
+
+
+def test_create_idempotent_can_bootstrap_too():
+    sure, client = _empty_client()
+
+    result = client.create_idempotent(_txn(), "key-1")
+
+    assert result.status == "created"
+    assert client.supports_idempotency() is True
+
+
+@pytest.mark.parametrize(
+    "reason", ["missing_keys", "malformed", "error", "amount_not_fixed_point"]
+)
+def test_other_unsupported_reasons_never_bootstrap(reason):
+    sure = FakeSure()
+    client = TransactionsClient(sure, sleep=lambda _s: None, clock=lambda: 0.0)
+    if reason == "missing_keys":
+        sure.old_server = True
+    elif reason == "amount_not_fixed_point":
+        sure.entries[0]["amount_decimal"] = "1e2"
+    elif reason == "error":
+        sure.list_error = True
+    else:
+        sure.get_response = lambda *_a, **_k: FakeResponse(200, {"transactions": 7})
+
+    result = client.deliver_with_retry(_txn(), "key-1")
+
+    assert result.state == "failed:sure_idempotency_unsupported:probe"
+    assert sure.posts == []
+
+
+def test_empty_family_bootstrap_through_deliver_canonical(engine):
+    sure, client = _empty_client()
+    first, second = make_canonical(engine), make_canonical(engine, day=3)
+
+    one = deliver(engine, client, first)
+    two = deliver(engine, client, second)
+
+    assert one.status == dl.DeliveryStatus.DELIVERED and one.posts == 1
+    assert two.status == dl.DeliveryStatus.DELIVERED
+    assert len(sure.posts) == 2
+
+
+def test_ambiguous_bootstrap_through_deliver_canonical_blocks_the_rest(engine):
+    sure, client = _empty_client()
+    sure.faults = ["500"]
+    first, second = make_canonical(engine), make_canonical(engine, day=3)
+
+    one = deliver(engine, client, first)
+    two = deliver(engine, client, second)
+
+    assert one.status == dl.DeliveryStatus.AMBIGUOUS
+    assert two.status == dl.DeliveryStatus.REFUSED
+    assert prov.get_delivery(engine, second) is None
+    assert len(sure.posts) == 1
+
+
+def test_ambiguous_bootstrap_row_is_never_resent_by_deliver(engine):
+    sure, client = _empty_client()
+    sure.faults = ["timeout_after_write"]
+    canonical_id = make_canonical(engine)
+
+    one = deliver(engine, client, canonical_id)
+    assert one.status == dl.DeliveryStatus.AMBIGUOUS
+    with pytest.raises(prov.IllegalDeliveryTransition):
+        deliver(engine, client, canonical_id)
+    assert len(sure.posts) == 1
+
+
+def test_failed_bootstrap_through_deliver_canonical_can_be_retried(engine):
+    sure, client = _empty_client()
+    sure.faults = ["connect"]
+    canonical_id = make_canonical(engine)
+
+    one = deliver(engine, client, canonical_id)
+    two = deliver(engine, client, canonical_id)
+
+    assert one.status == dl.DeliveryStatus.FAILED and one.posts == 1
+    assert two.status == dl.DeliveryStatus.DELIVERED
+
+
+def test_reprobe_without_keys_through_deliver_canonical_is_review(engine):
+    sure, client = _empty_client()
+    sure.list_old_shape = True
+    first, second = make_canonical(engine), make_canonical(engine, day=3)
+
+    one = deliver(engine, client, first)
+    two = deliver(engine, client, second)
+
+    assert one.status == dl.DeliveryStatus.REVIEW
+    assert two.status == dl.DeliveryStatus.REFUSED
+    assert len(sure.posts) == 1

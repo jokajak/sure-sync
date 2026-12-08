@@ -947,3 +947,35 @@ def test_sensitive_details_only_with_log_sensitive(client, sure, capfd, monkeypa
     out, _err = capfd.readouterr()
     assert PAYEE in out
     assert "External ID:" in out
+
+
+# -- bootstrap write into an empty family (#96) ---------------------------------
+
+
+def test_empty_family_bootstraps_over_http_and_logs_fixed_words(client, sure, capfd):
+    sure.entries.clear()
+    assert client.supports_idempotency() is False
+    assert sure.posts == []
+
+    first = client.deliver_with_retry(txn(), EXTERNAL_ID)
+    second = client.deliver_with_retry(txn(), "second-key")
+
+    assert first.state == "created" and first.attempts == 1
+    assert second.state == "created"
+    assert client.supports_idempotency() is True
+    out = capfd.readouterr().out
+    assert "txn.probe idempotency=bootstrap reason=empty" in out
+    assert "txn.probe idempotency=supported reason=ok after=bootstrap" in out
+    assert PAYEE not in out and EXTERNAL_ID not in out
+
+
+def test_empty_family_bootstrap_to_a_server_ignoring_keys_is_review(client, sure):
+    sure.entries.clear()
+    sure.drop_on_create = True
+
+    first = client.deliver_with_retry(txn(), EXTERNAL_ID)
+    later = client.deliver_with_retry(txn(), "second-key")
+
+    assert first.state == "review:sure_idempotency_unsupported"
+    assert later.state == "failed:sure_idempotency_unsupported:probe"
+    assert len(sure.posts) == 1

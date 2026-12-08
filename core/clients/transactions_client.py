@@ -230,6 +230,50 @@ def _evidence_mismatches(payload: dict, transaction: Transaction) -> list[str]:
     return mismatched
 
 
+GATE_SUPPORTED = "supported"
+GATE_BOOTSTRAP = "bootstrap"
+GATE_REFUSED = "refused"
+
+
+class IdempotencyGate:
+    """Result of ``TransactionsClient.idempotency_gate()``; a context manager.
+
+    A bootstrap gate owns the client's single bootstrap slot. Leaving the
+    ``with`` block without having sent the write frees the slot unspent.
+    """
+
+    def __init__(self, client, mode, reason=None):
+        self._client = client
+        self.mode = mode
+        self.reason = reason
+        self._open = mode == GATE_BOOTSTRAP
+
+    def _finish(self, spent: bool):
+        if self._open:
+            self._open = False
+            self._client._release_bootstrap(spent)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self._finish(spent=False)
+        return False
+
+
+class _BorrowedGate:
+    """Lets a caller-owned gate be used in a ``with`` without closing it."""
+
+    def __init__(self, gate):
+        self._gate = gate
+
+    def __enter__(self):
+        return self._gate
+
+    def __exit__(self, *_exc):
+        return False
+
+
 class TransactionsClient:
     def __init__(self, base_client, sleep=None, clock=None):
         self.base = base_client
@@ -239,6 +283,9 @@ class TransactionsClient:
         # Cached idempotency verdict (None = not yet established).
         self._idempotency_supported = None
         self._probe_lock = threading.Lock()
+        # Bootstrap write (#96): guarded by _probe_lock.
+        self._bootstrap_in_flight = False
+        self._bootstrap_spent = False
 
     def list(self, params=None):
         return self.base.get("/transactions", params=params)
@@ -471,17 +518,99 @@ class TransactionsClient:
         A definite verdict (a transaction was inspected) is cached for the
         lifetime of this client; errors and an empty list are not cached, so
         a later call probes again. This is a field-shape check only: it is
-        never a reason to re-send a write whose outcome is unknown.
+        never a reason to re-send a write whose outcome is unknown. It never
+        grants a bootstrap write; see ``idempotency_gate``.
         """
         with self._probe_lock:
             if self._idempotency_supported is not None and not refresh:
                 return self._idempotency_supported
-            supported, reason, definite = self._probe_idempotency()
-            if definite:
-                self._idempotency_supported = supported
-            verdict = "supported" if supported else "unsupported"
-            log(f"txn.probe idempotency={verdict} reason={reason}")
+            supported, reason, _definite = self._probe_locked()
+            self._log_probe(supported, reason)
             return supported
+
+    def _probe_locked(self):
+        """Probe and cache a definite verdict. Caller holds ``_probe_lock``."""
+        supported, reason, definite = self._probe_idempotency()
+        if definite:
+            self._idempotency_supported = supported
+        return supported, reason, definite
+
+    @staticmethod
+    def _log_probe(supported, reason, suffix=""):
+        verdict = "supported" if supported else "unsupported"
+        log(f"txn.probe idempotency={verdict} reason={reason}{suffix}")
+
+    def idempotency_gate(self) -> "IdempotencyGate":
+        """Decide whether a keyed write may be sent: a context manager.
+
+        ``gate.mode`` is ``GATE_SUPPORTED`` (probe confirmed), ``GATE_BOOTSTRAP``
+        (the family is empty, so this one write may go out to establish
+        support) or ``GATE_REFUSED``. A bootstrap gate holds the client's only
+        bootstrap slot until the write has been sent and settled, or the
+        ``with`` block exits without sending (the slot is then free again).
+        Pass the gate to ``deliver_with_retry`` / ``create_idempotent``.
+        """
+        return IdempotencyGate(self, *self._acquire_gate())
+
+    def _acquire_gate(self):
+        with self._probe_lock:
+            cached = self._idempotency_supported
+            if cached is not None:
+                return (GATE_SUPPORTED if cached else GATE_REFUSED), None
+            if self._bootstrap_in_flight:
+                # Someone else's bootstrap decides this; refused as before.
+                return GATE_REFUSED, None
+            supported, reason, _definite = self._probe_locked()
+            if supported:
+                self._log_probe(True, reason)
+                return GATE_SUPPORTED, None
+            # Only a probe that proved the family empty may bootstrap. Every
+            # other reason (missing_keys, malformed, error, ...) stays refused.
+            if reason == "empty" and not self._bootstrap_spent:
+                self._bootstrap_in_flight = True
+                log("txn.probe idempotency=bootstrap reason=empty")
+                return GATE_BOOTSTRAP, reason
+            self._log_probe(False, reason)
+            return GATE_REFUSED, reason
+
+    def _release_bootstrap(self, spent: bool):
+        with self._probe_lock:
+            self._bootstrap_in_flight = False
+            if spent:
+                self._bootstrap_spent = True
+
+    def _settle_bootstrap(self, result: CreationResult) -> CreationResult:
+        """Re-probe after the bootstrap write created an entry.
+
+        The family now has a row, so the verdict is definite. If the server
+        does not expose the contract it ignored the key (the entry may not be
+        deduplicated): the probe is revoked and the result becomes review.
+        """
+        with self._probe_lock:
+            supported, reason, definite = self._probe_locked()
+            self._log_probe(supported, reason, " after=bootstrap")
+        if supported or not definite:
+            # An unconfirmed re-probe (error) is left uncached; the spent
+            # slot still forbids a second bootstrap.
+            return result
+        self._idempotency_supported = False
+        return _review(SURE_IDEMPOTENCY_UNSUPPORTED, result.remote_id, ())
+
+    def _attempt_gated(self, transaction, external_id, gate):
+        """``_attempt``, except a bootstrap write: one attempt, then settled."""
+        if gate.mode != GATE_BOOTSTRAP:
+            return self._attempt(transaction, external_id)
+        # Anything that may have reached the server spends the bootstrap.
+        spent = True
+        try:
+            result, _retry = self._attempt(transaction, external_id)
+            if result.status in (CREATED, EXISTING):
+                result = self._settle_bootstrap(result)
+            elif result.status == FAILED:
+                spent = False  # proven no-write: a later bootstrap may retry
+            return result, None
+        finally:
+            gate._finish(spent)
 
     def _probe_idempotency(self):
         """Return ``(supported, reason, definite)``; ``reason`` is a fixed word."""
@@ -672,13 +801,16 @@ class TransactionsClient:
             )
         return result, None
 
-    def _preflight(self, transaction: Transaction, external_id):
+    def _preflight(self, transaction: Transaction, external_id, gate):
         """A FAILED CreationResult if nothing may be sent, else None."""
         reason = self._invalid_reason(transaction, external_id)
         if reason is not None:
             log(f"txn.deliver invalid reason={reason}")
             return _failed(INVALID_TRANSACTION, message="Invalid transaction")
-        if not self.supports_idempotency():
+        # A bootstrap gate is good for one send only.
+        if gate.mode == GATE_REFUSED or (
+            gate.mode == GATE_BOOTSTRAP and not gate._open
+        ):
             log(f"txn.deliver refused code={SURE_IDEMPOTENCY_NOT_CONFIRMED}")
             return _failed(
                 SURE_IDEMPOTENCY_NOT_CONFIRMED,
@@ -687,7 +819,7 @@ class TransactionsClient:
         return None
 
     def create_idempotent(
-        self, transaction: Transaction, external_id: str
+        self, transaction: Transaction, external_id: str, gate=None
     ) -> CreationResult:
         """Create ``transaction`` once per (account, SURE_SOURCE, external_id).
 
@@ -697,14 +829,20 @@ class TransactionsClient:
         when it does not; AMBIGUOUS when the request may or may not have been
         applied; or FAILED. ``code`` holds a safe error code for the last
         three and ``remote_id`` Sure's transaction id when one was returned.
-        Refuses to send anything unless ``supports_idempotency()`` is True.
+        Refuses to send anything unless support is confirmed, except for the
+        single bootstrap write into an empty family (see ``idempotency_gate``).
         """
-        refused = self._preflight(transaction, external_id)
-        if refused is not None:
-            return refused
-        result, _reason = self._attempt(transaction, external_id)
-        _log_outcome(result, attempt=1)
-        return result
+        with self._gate_or(gate) as gate:
+            refused = self._preflight(transaction, external_id, gate)
+            if refused is not None:
+                return refused
+            result, _reason = self._attempt_gated(transaction, external_id, gate)
+            _log_outcome(result, attempt=1)
+            return result
+
+    def _gate_or(self, gate):
+        """The caller's gate (left open for them), or a fresh one to close."""
+        return _BorrowedGate(gate) if gate is not None else self.idempotency_gate()
 
     def deliver_with_retry(
         self,
@@ -713,6 +851,7 @@ class TransactionsClient:
         attempts: int = 3,
         backoff=1.0,
         sleep=None,
+        gate=None,
     ) -> DeliveryResult:
         """Deliver, retrying only requests that never reached Sure.
 
@@ -726,19 +865,28 @@ class TransactionsClient:
 
         ``backoff`` is the base delay in seconds (doubled per retry) or a
         callable ``attempt -> seconds``. ``sleep`` overrides the client's for
-        this call.
+        this call. ``gate`` is an ``idempotency_gate()`` the caller already
+        holds; a bootstrap write is a single attempt with no retry of any kind.
         """
         if attempts < 1:
             raise ValueError("attempts must be at least 1")
         sleep = sleep or self._sleep
 
-        refused = self._preflight(transaction, external_id)
+        with self._gate_or(gate) as gate:
+            return self._deliver_gated(
+                transaction, external_id, attempts, backoff, sleep, gate
+            )
+
+    def _deliver_gated(self, transaction, external_id, attempts, backoff, sleep, gate):
+        refused = self._preflight(transaction, external_id, gate)
         if refused is not None:
             return DeliveryResult(state=delivery_failed(refused.code), attempts=0)
+        if gate.mode == GATE_BOOTSTRAP:
+            attempts = 1
 
         results = []
         while True:
-            result, retry_reason = self._attempt(transaction, external_id)
+            result, retry_reason = self._attempt_gated(transaction, external_id, gate)
             results.append(result)
             if result.status in (CREATED, EXISTING):
                 _log_outcome(result, len(results))

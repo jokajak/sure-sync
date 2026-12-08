@@ -55,8 +55,57 @@ server that predates those fields therefore lacks the keys.
 The probe fails closed. A missing key, a non-fixed-point amount, an error or
 an empty transaction list all return False, and nothing is sent. A definite
 verdict, where a row was inspected, is cached on the client. An error or an
-empty list is not cached, so the next call probes again. A brand-new Sure
-family with no transactions cannot be confirmed until it has one.
+empty list is not cached, so the next call probes again.
+
+### Bootstrap write (empty family)
+
+A brand-new Sure family has no row to inspect, so the probe alone could never
+confirm it and the first transaction could never be delivered (issue #96).
+`idempotency_gate()` therefore grants a **bootstrap**: one keyed
+(`external_id` + `source`) write that goes out although support is not yet
+confirmed. `supports_idempotency()` itself never grants one and still returns
+False for an empty family.
+
+Rules:
+
+- **Only the probe reason `empty`** qualifies. `missing_keys`, `malformed`,
+  `error` (including a 429 or any non-200) and `amount_not_fixed_point` stay
+  refused exactly as before.
+- **Why it is safe:** an empty family has nothing the write could duplicate,
+  and the write carries the key. If the server honours the key, nothing is
+  lost; if it ignores the key, the single resulting entry is detected below.
+- **One attempt.** No retry of any kind, not even a connect failure, whatever
+  `attempts` says.
+- **One in flight per client.** The slot is guarded by the probe lock. A
+  concurrent caller is refused (`sure_idempotency_unsupported:probe`) with
+  nothing written or sent, exactly as for an unconfirmed server.
+- **Success:** a 201/200 whose evidence matches triggers an immediate
+  re-probe (`refresh`). The family now has a row, so the verdict is definite.
+  If supported it is cached and delivery continues normally
+  (`txn.probe idempotency=supported reason=ok after=bootstrap`). If it is
+  not (for example `missing_keys`: the server ignored the key), the probe is
+  revoked and the bootstrap's own result becomes
+  `review:sure_idempotency_unsupported`, like an echo mismatch; every later
+  delivery is refused. A re-probe that merely errors leaves the verdict
+  uncached and the result `created`.
+- **Ambiguous or review outcome** (timeout, 5xx, lost connection, evidence
+  mismatch): the bootstrap is spent. It is never resent and this client never
+  grants another one. If the write did land, the next probe sees a keyed row
+  and decides on its own evidence; if the family is still empty, deliveries
+  stay refused.
+- **Proven no-write failure** (connect failure, 401/403/422 with Sure's
+  error body) or a local refusal before sending (`invalid_transaction`): the
+  slot is freed and a later bootstrap may be granted.
+- The gate is held by `deliver_canonical` across the intent commit and the
+  send, so a refused caller writes no delivery row. Default log lines:
+  `txn.probe idempotency=bootstrap reason=empty`,
+  `delivery.deliver bootstrap`.
+
+Limits: the guard is per client instance. Two processes (or clients) that
+probe the same empty family at the same moment can each bootstrap once, and
+two different keys are two entries. Run one delivery process per Sure
+family for the first transaction, or accept at most one extra bootstrap
+entry per process.
 
 The probe is a field-shape check only. It shows that the server exposes the
 fields, not that its write endpoint enforces the uniqueness semantics, so it
@@ -163,7 +212,8 @@ returns a `DeliveryResult` whose `state` is one of:
 
 `is_safe_delivery_state` validates the state.
 
-It runs only after the probe has confirmed support. It retries only an attempt
+It runs only after the probe has confirmed support (or as the single,
+unretried bootstrap write into an empty family). It retries only an attempt
 that provably never reached the server, and always resends exactly the same
 `external_id`. The only retried case is a **connect failure**:
 `requests.ConnectTimeout`, or a `ConnectionError` whose cause is urllib3's
@@ -286,9 +336,11 @@ into the worker, web or CLI yet.
    notes=None)`) must be passed by the caller. A blank name, an amount Sure
    cannot store, a blank Sure account or an unknown canonical raises `DeliveryInputError`/`ProvenanceError` before
    anything is written or sent. The name is not part of the evidence check.
-2. **Capability.** `supports_idempotency()` (a read-only GET). If support is
+2. **Capability.** `idempotency_gate()` (a read-only GET). If support is
    not confirmed the result is `refused`: no delivery row is written and
-   nothing is posted. There is no fallback to the legacy `create()`.
+   nothing is posted. There is no fallback to the legacy `create()`. The only
+   exception is the single-attempt [bootstrap write](#bootstrap-write-empty-family)
+   into an empty Sure family.
 3. **Intent.** `begin_delivery` commits the `pending` row (attempt *n*)
    before the POST. A second caller for the same canonical, while one is
    pending, ambiguous or succeeded, gets `IllegalDeliveryTransition` and
