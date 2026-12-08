@@ -70,7 +70,12 @@ is uncertain, a matching read-back can confirm it; a miss does **not** authorize
 another POST. The worker periodically rechecks that account. Files in review
 remain there even if a later lookup confirms a delivery. If the worker reports
 `sure_api_error:connection`, re-drop that exact file when Sure is reachable;
-confirmed rows are skipped and the unsent rows can continue. Do not manually reset
+confirmed rows are skipped and the unsent rows can continue. If it reports
+`sure_idempotency_unsupported:probe`, the worker could not confirm that Sure
+supports the `source`/`external_id` contract (or another import was still
+establishing it), so it stopped at the first refused row and sent nothing more; the file is
+in `failed/needs-review`. Once Sure is confirmed to support it, re-drop that
+exact file: no delivery was recorded, so every row is delivered. Do not manually reset
 an ambiguous delivery until you have checked Sure.
 
 ## Upload from a saved account in the dashboard

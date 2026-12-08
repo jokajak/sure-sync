@@ -10,6 +10,7 @@ from sqlmodel import Session
 from core.helpers.errors import (
     IMPORT_NEEDS_REVIEW,
     SURE_API_ERROR,
+    SURE_IDEMPOTENCY_NOT_CONFIRMED,
     classify_error,
     delivery_failed,
 )
@@ -165,6 +166,7 @@ class MilestoneProcessor:
             requested = set()
             unresolved = set()
             unreachable = False
+            blocked = False
             for row in result.rows:
                 canonical = row.canonical_id
                 if canonical is None or canonical in requested:
@@ -199,7 +201,20 @@ class MilestoneProcessor:
                         # Sure returns, not another retry cycle per row.
                         unreachable = True
                         break
-            if unresolved and not unreachable:
+                    if outcome.status is DeliveryStatus.REFUSED and (
+                        outcome.code == SURE_IDEMPOTENCY_NOT_CONFIRMED
+                    ):
+                        # Refused before any delivery row or request: Sure
+                        # received nothing, and the verdict is per client, so
+                        # every remaining row would be refused (and re-probe)
+                        # identically. Stop; the canonical rows stay
+                        # undelivered and replay once support is confirmed.
+                        blocked = True
+                        break
+            # Recovery only looks up pending/ambiguous sends. A refusal wrote
+            # nothing and a probe that cannot confirm the contract (or a
+            # concurrent bootstrap in flight) cannot make a lookup useful.
+            if unresolved and not unreachable and not blocked:
                 self._recover(timedelta(0))
                 unresolved = {
                     canonical
@@ -209,13 +224,17 @@ class MilestoneProcessor:
             log(
                 f"import.completed file={label} replay={result.replayed} "
                 f"delivered={delivered} review={uncertain} unresolved={len(unresolved)}"
+                + (f" error={SURE_IDEMPOTENCY_NOT_CONFIRMED}" if blocked else "")
+                + (f" error={SURE_API_ERROR}:connection" if unreachable else "")
             )
             if uncertain or unresolved:
                 self._archive(
                     path,
                     review,
                     identity,
-                    f"{SURE_API_ERROR}:connection"
+                    SURE_IDEMPOTENCY_NOT_CONFIRMED
+                    if blocked
+                    else f"{SURE_API_ERROR}:connection"
                     if unreachable
                     else IMPORT_NEEDS_REVIEW,
                 )

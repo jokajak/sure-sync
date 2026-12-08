@@ -214,6 +214,48 @@ def test_connection_failure_stops_file_then_exact_replay_resumes(pilot, monkeypa
     assert stats.metrics.success == 1
 
 
+def test_unconfirmed_idempotency_stops_after_first_row_then_replay_delivers(
+    pilot, monkeypatch, caplog
+):
+    from processors import milestone_processor
+
+    inbox, remote, engine, watcher, _, _, stats = pilot
+    calls = []
+    original = milestone_processor.deliver_canonical
+
+    def counting(*args, **kwargs):
+        calls.append(args[2])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(milestone_processor, "deliver_canonical", counting)
+    # An old server: the probe inspects a row without the idempotency keys.
+    remote.old_server = True
+    content = statement(5)
+    stage(inbox, watcher, "blocked.qfx", content)
+
+    assert len(calls) == 1  # one refusal, not one per row
+    assert not remote.posts
+    assert totals(engine) == (1, 5, 0)  # canonicals kept, no delivery rows
+    assert list((inbox / "failed" / "needs-review").rglob("*.qfx"))
+    assert stats.last_error == "sure_idempotency_unsupported:probe"
+    assert stats.metrics.failed == 1
+
+    # Support is now confirmed; re-dropping the same statement delivers all.
+    remote.old_server = False
+    processor_client = milestone_processor_client(watcher)
+    processor_client._idempotency_supported = None
+    calls.clear()
+    stage(inbox, watcher, "again.qfx", content)
+    assert len(remote.posts) == 5
+    assert len(calls) == 5
+    assert totals(engine) == (1, 5, 5)
+    assert stats.metrics.success == 1
+
+
+def milestone_processor_client(watcher):
+    return watcher.process_file.__self__.client
+
+
 def test_unknown_remote_outcome_keeps_file_for_review(pilot):
     inbox, remote, engine, watcher, _, _, stats = pilot
     remote.faults.append("500")
