@@ -1,18 +1,6 @@
-<!DOCTYPE html>
-<html>
-    <head>
-        <title>Sure Sync Web</title>
+{% extends "base.html" %}
 
-        <link
-            rel="stylesheet"
-            href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css"
-        />
-
-        <link rel="stylesheet" href="/static/style.css">
-        <script src="/static/app.js" defer></script>
-    </head>
-
-    <body>
+{% block content %}
         <div class="topbar">
             <div class="files-log-inline">
                 <div class="files-log-title">
@@ -20,7 +8,7 @@
                 </div>
 
                 <div class="divider"></div>
-                
+
                 <div class="inline-stat processed">
                     <span class="dot"></span>
                     <span class="inline-label">Processed</span>
@@ -52,11 +40,14 @@
                 </div>
             </div>
 
-            {% if uploads_enabled %}<a href="/upload" class="settings-link">Upload statement</a>{% endif %}
-            <a href="/settings" class="settings-link">
-                <i class="fa-solid fa-gear"></i>
-                <span>Accounts</span>
-            </a>
+            <div class="topbar-actions">
+                {% if uploads_enabled %}<a href="/upload" class="settings-link">Upload statement</a>{% endif %}
+                <a href="/settings" class="settings-link">
+                    <i class="fa-solid fa-gear"></i>
+                    <span>Accounts</span>
+                </a>
+                {{ theme_picker() }}
+            </div>
         </div>
 
         <div class="grid">
@@ -181,9 +172,7 @@
                 </nav>
             </div>
         </div>
-    </body>
-</html>
-
-<script>
-    const allSureAccounts = {{ sure_accounts | tojson }};
-</script>
+    <script>
+        const allSureAccounts = {{ sure_accounts | tojson }};
+    </script>
+{% endblock %}

@@ -1,14 +1,15 @@
-<!doctype html>
-<html lang="en">
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Upload statement | Sure Sync</title>
-    <script src="/static/upload.js" defer></script>
-</head>
-<body>
-    <nav><a href="{{ '/settings/accounts' if account_id else '/' }}">{{ 'Back to accounts' if account_id else 'Back to dashboard' }}</a></nav>
-    <main>
+{% extends "base.html" %}
+
+{% block title %}Upload statement | Sure Sync{% endblock %}
+{% block icons %}{% endblock %}
+{% block page_head %}<script src="/static/upload.js" defer></script>{% endblock %}
+
+{% block content %}
+    <nav class="accounts-topbar">
+        <a class="back-dashboard-link" href="{{ '/settings/accounts' if account_id else '/' }}">{{ 'Back to accounts' if account_id else 'Back to dashboard' }}</a>
+        {{ theme_picker() }}
+    </nav>
+    <main class="panel statement-upload">
         <h1>Upload a bank statement</h1>
         {% if account_id %}
         <p>Uploading for <strong>{{ account_name }}</strong> to Sure account <strong>{{ sure_target }}</strong>.</p>
@@ -21,11 +22,10 @@
         <form id="statement-form"{% if account_id %} data-account-id="{{ account_id }}" data-binding-tag="{{ binding_tag }}"{% endif %}>
             <label for="statement-file">Statement</label>
             <input id="statement-file" type="file" accept="{{ '.ofx,.qfx' if account_id else '.csv,.ofx,.qfx' }}" required>
-            <button id="preview-statement" type="submit">Preview</button>
+            <button class="btn btn-add" id="preview-statement" type="submit">Preview</button>
         </form>
         <p id="statement-status" role="status"></p>
-        <button id="confirm-statement" type="button" hidden>Submit for import</button>
+        <button class="btn btn-add" id="confirm-statement" type="button" hidden>Submit for import</button>
         <noscript>JavaScript is needed to preview and upload the selected file.</noscript>
     </main>
-</body>
-</html>
+{% endblock %}
