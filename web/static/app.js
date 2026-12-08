@@ -139,9 +139,16 @@ function deleteRow(btn) {
 
 // click outside modal closes it
 var modal = document.getElementById("modal");
-if(modal) {
+if (modal) {
     modal.addEventListener("click", function(e) {
         if (e.target === this) closeModal();
+    });
+    document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing
+            && modal.style.display === "flex") {
+            event.preventDefault();
+            closeModal();
+        }
     });
 }
 
