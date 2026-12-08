@@ -157,3 +157,17 @@ def test_upload_outcome(upload_flow, scenario, expected):
 def test_upload_js_never_renders_html():
     source = (WEB / "static" / "upload.js").read_text()
     assert "innerHTML" not in source
+
+
+def test_escape_dismisses_account_modal():
+    node = shutil.which("node")
+    if node is None:
+        if os.environ.get("CI"):
+            pytest.fail("node is required in CI to test the account modal")
+        pytest.skip("node is not installed")
+    harness = Path(__file__).resolve().parent / "js" / "account_modal_harness.js"
+    subprocess.run(
+        [node, str(harness), str(WEB / "static" / "app.js")],
+        timeout=30,
+        check=True,
+    )
