@@ -100,9 +100,7 @@
                 <input type="text" name="bank_name" placeholder="Bank name" required>
                 <input type="text" name="bank_id" placeholder="Bank ID"
                        pattern="[^\p{White_Space}\p{Cc}\p{Cf}]*"
-                       title="Bank ID cannot contain spaces or invisible characters."
-                       oninvalid="if (this.validity.patternMismatch) this.setCustomValidity(this.title);"
-                       oninput="this.setCustomValidity('');">
+                       title="Bank ID cannot contain spaces or invisible characters.">
                 <input type="text" name="account_name" placeholder="Account name" required>
                 <input type="text" name="account_id" placeholder="Account Id" required>
                 <select name="sure_account_id" required>
