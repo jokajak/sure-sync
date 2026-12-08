@@ -36,7 +36,7 @@ from core.services.reconciliation import (
     plan_reconciliation,
 )
 
-HEAD = "0003_import_provenance"
+HEAD = "0004_import_delivery_result"
 PREVIOUS = "0002_exact_transaction_amount"
 NEW_TABLES = {
     "statement_import",

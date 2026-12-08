@@ -133,6 +133,10 @@ class StatementImport(SQLModel, table=True):
         default=ImportOutcome.PENDING.value, sa_type=String(16), nullable=False
     )
     error_code: str | None = Field(default=None, sa_type=String(32))
+    # Result of the delivery phase of the latest run (revision 0004): a fixed
+    # safe code (core.helpers.errors), or NULL when nothing is outstanding.
+    # ``outcome`` stays local-reconciliation only: replay keys off it.
+    delivery_error_code: str | None = Field(default=None, sa_type=String(64))
     attempt_count: int = Field(default=1, nullable=False)
     # Bumped whenever planning evidence (format, profile, currency, coverage)
     # of a pending/failed import changes; a plan is bound to the value it read.

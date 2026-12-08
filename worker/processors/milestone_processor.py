@@ -157,10 +157,12 @@ class MilestoneProcessor:
             )
             return
 
+        import_id = None
         try:
             result = reconcile_local_import(
                 self.engine, statement.evidence, statement.observations
             )
+            import_id = result.import_id
             uncertain = sum(row.outcome is Outcome.REVIEW for row in result.rows)
             delivered = 0
             requested = set()
@@ -227,24 +229,34 @@ class MilestoneProcessor:
                 + (f" error={SURE_IDEMPOTENCY_NOT_CONFIRMED}" if blocked else "")
                 + (f" error={SURE_API_ERROR}:connection" if unreachable else "")
             )
-            if uncertain or unresolved:
-                self._archive(
-                    path,
-                    review,
-                    identity,
-                    SURE_IDEMPOTENCY_NOT_CONFIRMED
-                    if blocked
-                    else f"{SURE_API_ERROR}:connection"
-                    if unreachable
-                    else IMPORT_NEEDS_REVIEW,
-                )
+            code = (
+                SURE_IDEMPOTENCY_NOT_CONFIRMED
+                if blocked
+                else f"{SURE_API_ERROR}:connection"
+                if unreachable
+                else IMPORT_NEEDS_REVIEW
+                if uncertain or unresolved
+                else None
+            )
+            self._record_delivery_result(result.import_id, code)
+            if code is not None:
+                self._archive(path, review, identity, code)
             else:
                 self._archive(path, processed, identity)
         except Exception as error:
             # Local state or a remote delivery may already have committed.
             # Keep the original available for review, not a blind resend.
             log_sensitive(f"Import interrupted: {type(error).__name__}: {error}")
+            if import_id is not None:
+                self._record_delivery_result(import_id, IMPORT_NEEDS_REVIEW)
             self._archive(path, review, identity, IMPORT_NEEDS_REVIEW)
+
+    def _record_delivery_result(self, import_id, code):
+        """Durably note what delivery achieved; never fail the archive step."""
+        try:
+            provenance.record_delivery_result(self.engine, import_id, code)
+        except Exception as error:
+            log_sensitive(f"Delivery result not recorded: {type(error).__name__}")
 
     def _confirmed_for_route(self, canonical):
         row = provenance.get_delivery(self.engine, canonical)

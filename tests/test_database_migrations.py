@@ -17,7 +17,7 @@ from core.models.account import Account
 from core.models.transaction_db import Transaction as TransactionDb
 from core.services.account_service import create_account, get_accounts
 
-HEAD = "0003_import_provenance"
+HEAD = "0004_import_delivery_result"
 # Legacy REAL amounts as the pre-#3 worker stored them (float(Decimal)), and
 # the text revision 0002 must produce for each: the shortest form that
 # round-trips to the stored double.
@@ -304,3 +304,22 @@ def test_sqlite_preflight_stops_and_names_only_row_ids(monkeypatch, tmp_path):
             ).scalar()
             == "FLOAT"
         )
+
+
+def test_0004_adds_nullable_delivery_error_code_and_downgrades(monkeypatch, tmp_path):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATA_PATH", str(tmp_path))
+    init_db()
+    engine = get_engine()
+    columns = {c["name"]: c for c in inspect(engine).get_columns("statement_import")}
+    assert columns["delivery_error_code"]["nullable"] is True
+    assert columns["delivery_error_code"]["type"].length == 64
+
+    migrate("downgrade", "0003_import_provenance")
+    assert "delivery_error_code" not in {
+        c["name"] for c in inspect(get_engine()).get_columns("statement_import")
+    }
+    migrate("upgrade", "head")
+    assert "delivery_error_code" in {
+        c["name"] for c in inspect(get_engine()).get_columns("statement_import")
+    }

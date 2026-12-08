@@ -82,6 +82,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from core.helpers.clock import utc_now
+from core.helpers.errors import is_safe_error_code
 from core.models.account import Account
 from core.models.provenance import (
     CanonicalTransaction,
@@ -388,6 +389,21 @@ def fail_import(
         )
         if result.rowcount != 1:
             raise ProvenanceError("only a pending import can be marked failed")
+
+
+def record_delivery_result(engine: Engine, import_id: int, code: str | None) -> None:
+    """Record the delivery phase's fixed result code (``None`` clears it).
+
+    Never touches ``outcome``/``error_code`` (local reconciliation, replay).
+    """
+    if code is not None and not is_safe_error_code(code):
+        raise ProvenanceError("unknown delivery result code")
+    with _session(engine) as session, session.begin():
+        session.exec(
+            update(StatementImport)
+            .where(StatementImport.id == import_id)
+            .values(delivery_error_code=code, updated_at=utc_now())
+        )
 
 
 def import_coverage(record: StatementImport) -> CompleteCoverage | None:

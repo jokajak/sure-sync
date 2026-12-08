@@ -17,6 +17,7 @@ from core.clients.transactions_client import TransactionsClient
 from core.models.account import Account
 from core.models.provenance import CanonicalTransaction, Delivery, StatementImport
 from core.models.stats import AppStats
+from core.services.import_history import recent_imports
 from web.auth import BasicAuthMiddleware
 from web.routes import uploads
 from worker.milestone_route import browser_route_prefix
@@ -207,9 +208,17 @@ def test_connection_failure_stops_file_then_exact_replay_resumes(pilot, monkeypa
     assert len({post["external_id"] for post in remote.posts}) == 1
     assert totals(engine) == (1, 3, 1)
     assert stats.last_error == "sure_api_error:connection"
+    (summary,) = recent_imports(engine)
+    assert summary.outcome == "succeeded"  # local reconciliation is unchanged
+    assert summary.error_code == "sure_api_error:connection"
+    assert (summary.rows, summary.delivered, summary.not_sent) == (3, 0, 2)
+    assert summary.needs_review == 1
 
     stage(inbox, watcher, "replay.qfx", original_bytes)
     assert totals(engine) == (1, 3, 3)
+    (summary,) = recent_imports(engine)
+    assert summary.error_code is None
+    assert (summary.rows, summary.delivered, summary.not_sent) == (3, 3, 0)
     assert len(remote.posts) == 6
     assert stats.metrics.success == 1
 
@@ -239,6 +248,11 @@ def test_unconfirmed_idempotency_stops_after_first_row_then_replay_delivers(
     assert list((inbox / "failed" / "needs-review").rglob("*.qfx"))
     assert stats.last_error == "sure_idempotency_unsupported:probe"
     assert stats.metrics.failed == 1
+    (summary,) = recent_imports(engine)
+    assert summary.outcome == "succeeded"
+    assert summary.error_code == "sure_idempotency_unsupported:probe"
+    assert (summary.rows, summary.delivered, summary.not_sent) == (5, 0, 5)
+    assert summary.needs_review == 0
 
     # Support is now confirmed; re-dropping the same statement delivers all.
     remote.old_server = False
@@ -250,6 +264,9 @@ def test_unconfirmed_idempotency_stops_after_first_row_then_replay_delivers(
     assert len(calls) == 5
     assert totals(engine) == (1, 5, 5)
     assert stats.metrics.success == 1
+    (summary,) = recent_imports(engine)
+    assert summary.error_code is None
+    assert (summary.rows, summary.delivered, summary.not_sent) == (5, 5, 0)
 
 
 def milestone_processor_client(watcher):
@@ -264,6 +281,9 @@ def test_unknown_remote_outcome_keeps_file_for_review(pilot):
     assert len(remote.posts) == 1
     assert list((inbox / "failed" / "needs-review").rglob("*.qfx"))
     assert stats.last_error == "import_needs_review"
+    (summary,) = recent_imports(engine)
+    assert summary.error_code == "import_needs_review"
+    assert (summary.rows, summary.delivered, summary.needs_review) == (1, 0, 1)
 
     stage(inbox, watcher, "retry.qfx", first)
     assert len(remote.posts) == 1
