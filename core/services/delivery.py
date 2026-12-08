@@ -11,9 +11,11 @@ delivery") for the full rules; in short:
        canonical row stores only a normalized ``description_key``, never the
        payee, so the name is never invented). Invalid input raises
        ``DeliveryInputError`` before anything is written or sent.
-    2. Asks ``supports_idempotency()`` (a read-only GET). If support is not
+    2. Asks ``idempotency_gate()`` (a read-only GET). If support is not
        confirmed nothing is written locally and nothing is sent: the result is
-       ``refused``. There is no fallback to the legacy ``create()`` path.
+       ``refused``. There is no fallback to the legacy ``create()`` path. The
+       one exception is a bootstrap (#96): a probe that proves the Sure family
+       empty grants a single-attempt keyed write, which is then re-probed.
     3. Commits the intent (``begin_delivery`` -> ``pending``) before the POST.
        A concurrent caller for the same canonical gets
        ``IllegalDeliveryTransition`` here and sends nothing.
@@ -59,6 +61,11 @@ from enum import StrEnum
 from sqlalchemy.engine import Engine
 from sqlmodel import Session
 
+from core.clients.transactions_client import (
+    GATE_BOOTSTRAP,
+    GATE_REFUSED,
+    GATE_SUPPORTED,
+)
 from core.helpers.clock import utc_now
 from core.helpers.errors import (
     DELIVERY_CREATED,
@@ -341,18 +348,64 @@ def deliver_canonical(
     canonical = _canonical(engine, canonical_id)
     transaction = _transaction(canonical, sure_account_id, text)
 
-    if not client.supports_idempotency():
-        log(f"delivery.deliver refused code={SURE_IDEMPOTENCY_NOT_CONFIRMED}")
-        existing = provenance.get_delivery(engine, canonical_id)
-        return DeliveryOutcome(
-            canonical_id=canonical_id,
-            status=DeliveryStatus.REFUSED,
-            state=DeliveryState(existing.state) if existing else None,
-            attempt=existing.attempts if existing else None,
-            remote_id=existing.remote_id if existing else None,
-            code=SURE_IDEMPOTENCY_NOT_CONFIRMED,
+    with _idempotency_gate(client) as gate:
+        if gate.mode == GATE_REFUSED:
+            log(f"delivery.deliver refused code={SURE_IDEMPOTENCY_NOT_CONFIRMED}")
+            existing = provenance.get_delivery(engine, canonical_id)
+            return DeliveryOutcome(
+                canonical_id=canonical_id,
+                status=DeliveryStatus.REFUSED,
+                state=DeliveryState(existing.state) if existing else None,
+                attempt=existing.attempts if existing else None,
+                remote_id=existing.remote_id if existing else None,
+                code=SURE_IDEMPOTENCY_NOT_CONFIRMED,
+            )
+        return _deliver_gated(
+            engine,
+            client,
+            gate,
+            canonical_id,
+            sure_account_id,
+            transaction,
+            attempts,
+            backoff,
+            sleep,
         )
 
+
+def _idempotency_gate(client):
+    """The client's gate, or a gate-less shim for a plain ``supports_idempotency``.
+
+    A bootstrap gate (an empty Sure family, #96) is held across the intent
+    commit and the single send, so only one bootstrap is ever in flight.
+    """
+    if hasattr(client, "idempotency_gate"):
+        return client.idempotency_gate()
+    return _LegacyGate(client)
+
+
+class _LegacyGate:
+    def __init__(self, client):
+        self.mode = GATE_SUPPORTED if client.supports_idempotency() else GATE_REFUSED
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def _deliver_gated(
+    engine,
+    client,
+    gate,
+    canonical_id,
+    sure_account_id,
+    transaction,
+    attempts,
+    backoff,
+    sleep,
+):
     existing = provenance.get_delivery(engine, canonical_id)
     if (
         existing is not None
@@ -369,6 +422,11 @@ def deliver_canonical(
         f"[DELIVERY] canonical={canonical_id} attempt={delivery.attempts} "
         f"account={sure_account_id}"
     )
+    if gate.mode == GATE_BOOTSTRAP:
+        log("delivery.deliver bootstrap")
+        send_kwargs = {"gate": gate}
+    else:
+        send_kwargs = {}
     try:
         result = client.deliver_with_retry(
             transaction,
@@ -376,6 +434,7 @@ def deliver_canonical(
             attempts=attempts,
             backoff=backoff,
             sleep=sleep,
+            **send_kwargs,
         )
     except BaseException:
         # The request may have reached Sure: never leave it looking unsent.
