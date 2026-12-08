@@ -1,6 +1,9 @@
 (() => {
     const key = "sure-sync-theme";
     const root = document.documentElement;
+    const modes = ["system", "light", "dark"];
+    const labels = { system: "System", light: "Light", dark: "Dark" };
+    const nextMode = (mode) => modes[(modes.indexOf(mode) + 1) % modes.length];
 
     function readPreference() {
         try {
@@ -25,15 +28,21 @@
     apply(preference);
 
     document.addEventListener("DOMContentLoaded", () => {
-        const picker = document.getElementById("theme-picker");
-        const select = document.getElementById("theme-choice");
-        if (!picker || !select) return;
+        const button = document.getElementById("theme-toggle");
+        if (!button) return;
 
-        select.value = preference;
-        picker.hidden = false;
-        select.addEventListener("change", () => {
-            preference = select.value;
+        function labelButton() {
+            const label = `Theme: ${labels[preference]}. Switch to ${labels[nextMode(preference)]}.`;
+            button.setAttribute("aria-label", label);
+            button.title = label;
+        }
+
+        labelButton();
+        button.hidden = false;
+        button.addEventListener("click", () => {
+            preference = nextMode(preference);
             apply(preference);
+            labelButton();
             try {
                 if (preference === "system") {
                     localStorage.removeItem(key);

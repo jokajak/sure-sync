@@ -20,12 +20,13 @@ WEB = ROOT / "web"
         ("upload.html", "/static/upload.js"),
     ],
 )
-def test_theme_picker_is_shared(template, page_script):
+def test_theme_button_is_shared(template, page_script):
     env = Environment(loader=FileSystemLoader(WEB / "templates"), autoescape=True)
     html = env.get_template(template).render(sure_accounts=[], uploads=[], accounts=[])
-    assert html.count('id="theme-choice"') == 1
+    assert html.count('id="theme-toggle"') == 1
+    assert '<button type="button" class="theme-toggle"' in html
     for mode in ("system", "light", "dark"):
-        assert f'<option value="{mode}">' in html
+        assert f'class="theme-icon theme-icon-{mode}"' in html
     assert html.index('src="/static/theme.js"') < html.index('href="/static/style.css"')
     assert f'src="{page_script}" defer' in html
 
