@@ -65,22 +65,33 @@ a {
     gap: 10px;
 }
 
-.theme-picker:not([hidden]) {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    color: var(--muted);
-    font-size: 13px;
-    font-weight: 600;
+.theme-toggle:not([hidden]) {
+    display: inline-grid;
+    place-items: center;
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+    color: var(--accent);
+    cursor: pointer;
 }
 
-.theme-picker select {
-    padding: 7px 10px;
-    border: 1px solid var(--input-border);
-    border-radius: 8px;
-    background: var(--surface);
-    color: var(--text);
-    font: inherit;
+.theme-toggle:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+}
+
+.theme-icon {
+    display: none;
+}
+
+:root:not([data-theme]) .theme-icon-system,
+:root[data-theme="light"] .theme-icon-light,
+:root[data-theme="dark"] .theme-icon-dark {
+    display: block;
 }
 
 .statement-upload {
